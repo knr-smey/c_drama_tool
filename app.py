@@ -548,8 +548,12 @@ class DubbingAPI:
         except Exception as e:
             return {"error": str(e)}
 
-    def search_movies(self, query: str, limit: int = 8, proxy: str = None) -> dict:
-        """Searches online dramas and movies from the web using yt-dlp."""
+    def search_movies(self, query: str, limit: int = 8, proxy: str = None, offset: int = 0) -> dict:
+        """Searches online dramas and movies from the web using yt-dlp.
+
+        `offset` skips that many results, so callers can page through results
+        (e.g. infinite scroll) by requesting successive windows.
+        """
         query = (query or "").strip()
         if not query:
             return {"results": [], "count": 0}
@@ -575,7 +579,11 @@ class DubbingAPI:
                 ydl_opts["proxy"] = configured_proxy
 
             search_limit = min(max(int(limit), 1), 20)
-            search_target = f"ytsearch{search_limit}:{query}"
+            search_offset = min(max(int(offset or 0), 0), 480)
+            # yt-dlp has no native search offset: ask for offset+limit results and
+            # only materialise the requested window via playlist_items.
+            search_target = f"ytsearch{search_offset + search_limit}:{query}"
+            ydl_opts["playlist_items"] = f"{search_offset + 1}-{search_offset + search_limit}"
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(search_target, download=False)
@@ -616,9 +624,76 @@ class DubbingAPI:
                         "uploader": e.get("uploader") or e.get("channel") or "Online"
                     })
 
-                return {"results": results, "count": len(results)}
+                return {
+                    "results": results,
+                    "count": len(results),
+                    "offset": search_offset,
+                    "has_more": len(entries) >= search_limit and search_offset + search_limit < 500,
+                }
         except Exception as e:
             return {"error": str(e), "results": []}
+
+    def resolve_preview(self, url: str, proxy: str = "") -> dict:
+        """Resolves a direct playable media stream URL and metadata for an online video."""
+        target = (url or "").strip()
+        if not target:
+            return {"error": "No URL provided"}
+        if os.path.isfile(target):
+            return {
+                "stream_url": "",
+                "local_path": os.path.abspath(target),
+                "title": Path(target).stem,
+            }
+        try:
+            import yt_dlp
+            configured_proxy = (proxy or "").strip() or os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")
+            if not configured_proxy:
+                for auto_p in get_configured_proxies():
+                    if auto_p:
+                        configured_proxy = auto_p
+                        break
+
+            ydl_opts = {
+                "format": "best[ext=mp4][vcodec^=avc1][acodec!=none]/best[ext=mp4][acodec!=none]/best[acodec!=none]/best",
+                "skip_download": True,
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "socket_timeout": 15,
+            }
+            if configured_proxy:
+                ydl_opts["proxy"] = configured_proxy
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(target, download=False)
+                if not info:
+                    return {"error": "Could not resolve video stream"}
+                if "entries" in info and info["entries"]:
+                    info = info["entries"][0]
+                stream_url = info.get("url") or ""
+                if not stream_url:
+                    # Pick first progressive format with both audio and video
+                    for fmt in reversed(info.get("formats") or []):
+                        if fmt.get("url") and fmt.get("vcodec") != "none" and fmt.get("acodec") != "none":
+                            stream_url = fmt["url"]
+                            break
+                raw_dur = info.get("duration")
+                dur_str = ""
+                if raw_dur:
+                    try:
+                        m, s = divmod(int(raw_dur), 60)
+                        h, m = divmod(m, 60)
+                        dur_str = f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
+                    except Exception:
+                        dur_str = str(raw_dur)
+                return {
+                    "stream_url": stream_url,
+                    "title": info.get("title") or "Video Preview",
+                    "duration": dur_str,
+                    "thumbnail": info.get("thumbnail") or "",
+                }
+        except Exception as e:
+            return {"error": str(e)}
 
     def list_library(self) -> dict:
         """Returns list of exported videos in the output directory."""
@@ -740,6 +815,12 @@ class DubbingAPI:
             source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir)
             if self._is_aborted:
                 return
+
+            self._broadcast("onSourceReady", {
+                "source_path": os.path.abspath(source_video_path),
+                "title": video_title,
+                "duration": video_duration,
+            })
 
             # =========================================================
             # STAGE 2: Audio Extraction (16kHz Mono PCM WAV)

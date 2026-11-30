@@ -8,12 +8,13 @@ Progress events are streamed to the browser with Server-Sent Events (SSE).
 """
 
 import json
+import mimetypes
 import os
 import queue
 import time
 import urllib.parse
 
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
 from app import OUTPUT_DIR, WEB_DIR, DubbingAPI
@@ -90,7 +91,8 @@ def search_movies():
     query = data.get("query", "")
     limit = data.get("limit", 8)
     proxy = data.get("proxy", "")
-    return jsonify(api.search_movies(query, limit, proxy))
+    offset = data.get("offset", 0)
+    return jsonify(api.search_movies(query, limit, proxy, offset))
 
 
 @app.get("/api/list_library")
@@ -149,9 +151,33 @@ def upload():
     return jsonify({"path": os.path.abspath(dest), "filename": safe_name})
 
 
+@app.post("/api/resolve_preview")
+def resolve_preview():
+    data = request.get_json(silent=True) or {}
+    url = data.get("url", "")
+    proxy = data.get("proxy", "")
+    return jsonify(api.resolve_preview(url, proxy))
+
+
+@app.get("/api/preview_video")
+def preview_video():
+    raw_path = (request.args.get("path") or "").strip()
+    if not raw_path:
+        return jsonify({"error": "Missing path parameter"}), 400
+    abs_path = os.path.abspath(raw_path)
+    allowed_exts = (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v")
+    if not os.path.isfile(abs_path) or not abs_path.lower().endswith(allowed_exts):
+        return jsonify({"error": "Video file not found"}), 404
+    mime_type, _ = mimetypes.guess_type(abs_path)
+    if abs_path.lower().endswith(".mkv") and not mime_type:
+        mime_type = "video/x-matroska"
+    return send_file(abs_path, mimetype=mime_type or "video/mp4", conditional=True)
+
+
 @app.get("/api/download/<path:filename>")
 def download(filename):
-    return send_from_directory(OUTPUT_DIR, filename, as_attachment=True)
+    inline = request.args.get("inline") in ("1", "true", "yes")
+    return send_from_directory(OUTPUT_DIR, filename, as_attachment=not inline)
 
 
 @app.get("/api/events")

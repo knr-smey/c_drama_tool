@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Search, Sparkles, Film, User, Check, Play, ExternalLink, AlertTriangle } from 'lucide-react';
+
+const PAGE_SIZE = 12;
 
 const TRENDING_CHIPS = [
   { label: '⚔️ 一代名剑 (Master Sword)', query: '一代名剑' },
@@ -17,41 +19,118 @@ export default function MovieExplorerView({
 }) {
   const [query, setQuery] = useState('一代名剑');
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [results, setResults] = useState([]);
   const [error, setError] = useState(null);
+  const [moreError, setMoreError] = useState(null);
+  const [hasMore, setHasMore] = useState(false);
+
+  // The query the current results belong to (the input box may have been edited since).
+  const activeQueryRef = useRef('');
+  // Bumped on every new search so stale "load more" responses are discarded.
+  const searchIdRef = useRef(0);
+  const busyRef = useRef(false);
+  // Next server-side offset (independent of deduped results.length).
+  const nextOffsetRef = useRef(0);
+  const [pageCount, setPageCount] = useState(0);
+  const scrollRef = useRef(null);
+  const sentinelRef = useRef(null);
 
   useEffect(() => {
     // Initial fetch on mount
     handleSearch('chinese drama short');
   }, []);
 
+  const fetchPage = async (q, offset) => {
+    const res = await fetch('/api/search_movies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: q, limit: PAGE_SIZE, offset, proxy })
+    });
+    const data = await res.json();
+    if (data && data.error) throw new Error(data.error);
+    return data || {};
+  };
+
   const handleSearch = async (searchQuery) => {
     const q = (searchQuery || query).trim();
     if (!q || loading) return;
 
+    const searchId = ++searchIdRef.current;
+    activeQueryRef.current = q;
+    busyRef.current = true;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
+    setMoreError(null);
+    setHasMore(false);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
 
     try {
-      const res = await fetch('/api/search_movies', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, limit: 12, proxy })
-      });
-      const data = await res.json();
-      if (data && data.error) {
-        setError(data.error);
-        setResults([]);
-      } else {
-        setResults((data && data.results) || []);
-      }
+      const data = await fetchPage(q, 0);
+      if (searchId !== searchIdRef.current) return;
+      const page = data.results || [];
+      nextOffsetRef.current = PAGE_SIZE;
+      setPageCount(1);
+      setResults(page);
+      setHasMore(data.has_more ?? page.length >= PAGE_SIZE);
     } catch (err) {
+      if (searchId !== searchIdRef.current) return;
       setError(err.message || 'Failed to search online videos');
       setResults([]);
     } finally {
-      setLoading(false);
+      if (searchId === searchIdRef.current) {
+        busyRef.current = false;
+        setLoading(false);
+      }
     }
   };
+
+  const loadMore = useCallback(async () => {
+    if (busyRef.current || !hasMore || moreError) return;
+    const q = activeQueryRef.current;
+    if (!q) return;
+
+    const searchId = searchIdRef.current;
+    busyRef.current = true;
+    setLoadingMore(true);
+
+    try {
+      const data = await fetchPage(q, nextOffsetRef.current);
+      if (searchId !== searchIdRef.current) return;
+      const page = data.results || [];
+      nextOffsetRef.current += PAGE_SIZE;
+      setPageCount((n) => n + 1);
+      setResults((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        return prev.concat(page.filter((r) => r.id && !seen.has(r.id)));
+      });
+      setHasMore((data.has_more ?? page.length >= PAGE_SIZE) && page.length > 0);
+    } catch (err) {
+      if (searchId !== searchIdRef.current) return;
+      setMoreError(err.message || 'Failed to load more videos');
+    } finally {
+      if (searchId === searchIdRef.current) {
+        busyRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [hasMore, moreError, pageCount, proxy]);
+
+  // Load the next page when the bottom sentinel scrolls into view.
+  useEffect(() => {
+    const root = scrollRef.current;
+    const target = sentinelRef.current;
+    if (!root || !target || !hasMore) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting) loadMore();
+      },
+      { root, rootMargin: '300px' }
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [loadMore, hasMore, loading]);
 
   const handleQuick = (kw) => {
     setQuery(kw);
@@ -117,7 +196,7 @@ export default function MovieExplorerView({
       </div>
 
       {/* Results Workspace */}
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
         {loading ? (
           <div className="h-72 flex flex-col items-center justify-center text-center space-y-3">
             <div className="w-9 h-9 rounded-full border-2 border-dash-orange border-t-transparent animate-spin" />
@@ -195,6 +274,33 @@ export default function MovieExplorerView({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Infinite scroll footer */}
+        {!loading && !error && results.length > 0 && (
+          <div className="pb-6">
+            {hasMore && <div ref={sentinelRef} className="h-1" />}
+            {loadingMore ? (
+              <div className="flex items-center justify-center gap-2 py-4 text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                <div className="w-4 h-4 rounded-full border-2 border-dash-orange border-t-transparent animate-spin" />
+                Loading more dramas...
+              </div>
+            ) : moreError ? (
+              <div className="flex flex-col items-center gap-2 py-4 text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                <span>{moreError}</span>
+                <button
+                  onClick={() => setMoreError(null)}
+                  className="px-3 py-1 rounded-xl border border-[#e5e1d8] dark:border-[#2a2d39] hover:text-dash-orange hover:border-orange-300 transition-colors"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !hasMore ? (
+              <div className="py-4 text-center text-[11px] font-mono text-zinc-400 dark:text-zinc-500">
+                No more results
+              </div>
+            ) : null}
           </div>
         )}
       </div>

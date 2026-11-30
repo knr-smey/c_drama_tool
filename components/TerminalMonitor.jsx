@@ -35,7 +35,7 @@ export default function TerminalMonitor({
   };
 
   return (
-    <div className="flex-1 flex flex-col bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl overflow-hidden shadow-sm transition-colors duration-200">
+    <div className="flex-1 min-h-[220px] flex flex-col bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl overflow-hidden shadow-sm transition-colors duration-200">
       {/* Header Bar */}
       <div className="h-10 bg-[#faf9f5] dark:bg-[#121319] border-b border-[#ebe7df] dark:border-[#242630] px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">

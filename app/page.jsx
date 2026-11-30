@@ -10,6 +10,8 @@ import TimelineTrack from '@/components/TimelineTrack';
 import TerminalMonitor from '@/components/TerminalMonitor';
 import SuccessBanner from '@/components/SuccessBanner';
 import MovieSearchModal from '@/components/MovieSearchModal';
+import VideoPreview, { buildLocalPreviewUrl } from '@/components/VideoPreview';
+import VideoTheaterModal from '@/components/VideoTheaterModal';
 
 // Views
 import MovieExplorerView from '@/components/views/MovieExplorerView';
@@ -45,6 +47,9 @@ export default function Home() {
   const [stageHeadline, setStageHeadline] = useState('Ready to initialize dubbing pipeline');
   const [progressPct, setProgressPct] = useState(0);
   const [completedData, setCompletedData] = useState(null);
+  const [ingestedSourcePath, setIngestedSourcePath] = useState('');
+  const [previewTab, setPreviewTab] = useState('source');
+  const [theaterMedia, setTheaterMedia] = useState(null);
   const [logs, setLogs] = useState([]);
   const [autoScroll, setAutoScroll] = useState(true);
 
@@ -123,6 +128,17 @@ export default function Home() {
         }
       });
 
+      eventSource.addEventListener('onSourceReady', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data && data.source_path) {
+            setIngestedSourcePath(data.source_path);
+          }
+        } catch (err) {
+          console.error('Error handling SSE onSourceReady:', err);
+        }
+      });
+
       eventSource.addEventListener('onJobComplete', (e) => {
         try {
           const data = JSON.parse(e.data);
@@ -141,6 +157,7 @@ export default function Home() {
             time: new Date().toLocaleTimeString(),
           };
           setCompletedData(completed);
+          setPreviewTab('dubbed');
           appendLog('SUCCESS', `Dubbing complete! File saved at: ${completed.outputPath}`);
         } catch (err) {
           console.error('Error handling SSE onJobComplete:', err);
@@ -167,6 +184,12 @@ export default function Home() {
       if (eventSource) eventSource.close();
     };
   }, []);
+
+  // Reset source preview state when user loads a new input source
+  useEffect(() => {
+    setIngestedSourcePath('');
+    setPreviewTab('source');
+  }, [url]);
 
   const appendLog = (level, message, khmerText = null) => {
     const now = new Date();
@@ -201,6 +224,8 @@ export default function Home() {
     setStageBadge('Starting');
     setStageHeadline('Initializing dubbing pipeline...');
     setCompletedData(null);
+    setIngestedSourcePath('');
+    setPreviewTab('source');
 
     appendLog('INFO', `Starting pipeline for: ${payload.url}`);
     appendLog(
@@ -296,10 +321,14 @@ export default function Home() {
     }
   };
 
-  const handlePlayVideoPath = async (filePath, downloadUrl) => {
-    if (downloadUrl) {
-      window.open(downloadUrl, '_blank');
-      return;
+  const handleOpenExternalVideo = async (filePath, downloadUrl) => {
+    if (typeof window !== 'undefined' && window.electronAPI && window.electronAPI.openPath && filePath) {
+      try {
+        await window.electronAPI.openPath(filePath);
+        return;
+      } catch (err) {
+        console.warn('Electron openPath failed:', err);
+      }
     }
     if (filePath) {
       try {
@@ -308,10 +337,35 @@ export default function Home() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ file_path: filePath }),
         });
+        return;
       } catch (err) {
         appendLog('ERROR', `Playback error: ${err.message || err}`);
       }
     }
+    if (downloadUrl) {
+      window.open(downloadUrl, '_blank');
+    }
+  };
+
+  const handlePlayVideoPath = async (filePath, downloadUrl) => {
+    const src = filePath
+      ? buildLocalPreviewUrl(filePath)
+      : downloadUrl
+        ? `${downloadUrl}${downloadUrl.includes('?') ? '&' : '?'}inline=1`
+        : '';
+    if (src) {
+      const title = filePath ? filePath.split(/[/\\]/).pop() : 'Dubbed Video Preview';
+      setTheaterMedia({
+        title,
+        subtitle: filePath || 'Exported Dubbed Video',
+        kind: 'video',
+        src,
+        externalPath: filePath || '',
+        downloadUrl: downloadUrl || '',
+      });
+      return;
+    }
+    await handleOpenExternalVideo(filePath, downloadUrl);
   };
 
   const handleRevealPath = async (filePath) => {
@@ -328,13 +382,16 @@ export default function Home() {
     }
   };
 
-  // Called from MovieExplorerView
+  // Called from MovieExplorerView / MovieSearchModal
   const handleSelectMovieForDubbing = (movie) => {
     setUrl(movie.url);
     setSelectedVideoMeta({
       title: movie.title,
       duration: movie.duration,
+      thumbnail: movie.thumbnail || '',
+      uploader: movie.uploader || '',
     });
+    setIsSearchOpen(false);
     setActiveTab('editor'); // Switch seamlessly to Editor workspace
     appendLog('SUCCESS', `Loaded "${movie.title}" [${movie.duration}] into Editor.`);
   };
@@ -367,8 +424,8 @@ export default function Home() {
         {/* View Switcher */}
         {activeTab === 'editor' && (
           <main className="flex-1 flex overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]">
-            {/* Left/Center Canvas: Greeting Stats + Timeline + Output Console */}
-            <section className="flex-1 flex flex-col overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12] p-5 space-y-4">
+            {/* Left/Center Canvas: Greeting Stats + Video Preview + Timeline + Output Console */}
+            <section className="flex-1 flex flex-col overflow-y-auto bg-[#f6f5f0] dark:bg-[#0c0d12] p-5 space-y-4">
               
               {/* Studio Overview Card (Matching reference top card with stats & wave) */}
               <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-5 shadow-sm flex items-center justify-between shrink-0 transition-colors">
@@ -414,6 +471,22 @@ export default function Home() {
                   </div>
                 </div>
               </div>
+
+              {/* Screen Video Preview Card */}
+              <VideoPreview
+                url={url}
+                proxy={proxy}
+                selectedVideoMeta={selectedVideoMeta}
+                ingestedSourcePath={ingestedSourcePath}
+                completedData={completedData}
+                isRunning={isRunning}
+                previewTab={previewTab}
+                setPreviewTab={setPreviewTab}
+                onSelectLocalFile={handleSelectLocalFile}
+                onOpenSearch={() => setIsSearchOpen(true)}
+                onOpenTheater={(media) => setTheaterMedia(media)}
+                onOpenExternal={handleOpenExternalVideo}
+              />
 
               {/* Timeline Track Card */}
               <TimelineTrack
@@ -562,8 +635,16 @@ export default function Home() {
       <MovieSearchModal
         isOpen={isSearchOpen}
         onClose={() => setIsSearchOpen(false)}
-        onSelectMovie={(movie) => handleSelectMovieForDubbing(movie, productionMode)}
+        onSelectMovie={(movie) => handleSelectMovieForDubbing(movie)}
         proxy={proxy}
+      />
+
+      {/* Theater Video Preview Modal */}
+      <VideoTheaterModal
+        media={theaterMedia}
+        onClose={() => setTheaterMedia(null)}
+        onOpenExternal={handleOpenExternalVideo}
+        onRevealPath={handleRevealPath}
       />
 
       {/* Hidden file input for file upload fallback */}
