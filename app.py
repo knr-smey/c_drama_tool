@@ -381,6 +381,9 @@ def mymemory_language_code(lang: str) -> str:
     return _MYMEMORY_LANG_MAP.get(lang.lower(), lang)
 
 
+_AUTO_PROXY_CACHE = {"ts": 0.0, "value": {}}
+
+
 def get_configured_proxies(user_proxy: str = "") -> dict:
     """Returns proxy dictionary for requests, deep-translator, and edge-tts."""
     if user_proxy and user_proxy.strip():
@@ -394,16 +397,24 @@ def get_configured_proxies(user_proxy: str = "") -> dict:
         if val:
             return {"http": val, "https": val}
 
+    now = time.time()
+    if now - _AUTO_PROXY_CACHE["ts"] < 30.0:
+        return dict(_AUTO_PROXY_CACHE["value"])
+
     # Auto-detect local proxy ports if running (e.g. Clash 7890, v2ray 10809)
     import socket
+    detected = {}
     for port in (7890, 10809, 10808):
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+            with socket.create_connection(("127.0.0.1", port), timeout=0.08):
                 p = f"http://127.0.0.1:{port}"
-                return {"http": p, "https": p}
+                detected = {"http": p, "https": p}
+                break
         except (OSError, socket.timeout):
             pass
-    return {}
+    _AUTO_PROXY_CACHE["ts"] = now
+    _AUTO_PROXY_CACHE["value"] = detected
+    return dict(detected)
 
 
 
@@ -445,11 +456,70 @@ class DubbingAPI:
 
     def __init__(self):
         self._window = None
-        self._is_aborted = False
+        self._global_aborted = False
+        self._tls = threading.local()
+        self._current_cancel_event = None
         self._pipeline_thread = None
+        self._active_proc = None
+        self._active_job_id = 0
+        self._job_state = {
+            "is_running": False,
+            "stage": 0,
+            "stage_name": "Idle",
+            "progress": 0,
+            "message": "Ready to initialize dubbing pipeline",
+            "url": "",
+            "source_path": "",
+        }
         self._ffmpeg_path = resolve_ffmpeg_path()
         # Optional callback(event_name, data) for non-pywebview hosts (web server mode)
         self._event_sink = None
+        self._search_session = None
+        self._search_cache = {}
+        self._search_lock = threading.Lock()
+        # Pre-warm search TLS connection and default query in the background
+        threading.Thread(target=self._prewarm_search, daemon=True).start()
+
+    @property
+    def _is_aborted(self) -> bool:
+        ev = getattr(self._tls, "cancel_event", None)
+        if ev is not None:
+            return ev.is_set()
+        return self._global_aborted
+
+    @_is_aborted.setter
+    def _is_aborted(self, value: bool):
+        self._global_aborted = bool(value)
+        if value and self._current_cancel_event is not None:
+            self._current_cancel_event.set()
+
+    def _prewarm_search(self):
+        try:
+            self.search_movies("chinese drama short", limit=12)
+        except Exception:
+            pass
+
+    def _get_search_session(self):
+        if self._search_session is not None:
+            return self._search_session
+        import requests
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+
+        session = requests.Session()
+        retry = Retry(total=2, backoff_factor=0.15, allowed_methods=["POST", "GET"])
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        })
+        self._search_session = session
+        return session
 
     def _set_window(self, window):
         self._window = window
@@ -486,10 +556,20 @@ class DubbingAPI:
     def _emit_progress(self, stage: int, stage_name: str, progress: float, message: str = "",
                       log_level: str = "INFO", log_text: str = "", khmer_text: str = None):
         """Helper to send engine update events."""
+        thread_seq = getattr(self._tls, "job_seq", 0)
+        if thread_seq and thread_seq != self._active_job_id:
+            return
+        rounded = round(progress, 1)
+        self._job_state.update({
+            "stage": stage,
+            "stage_name": stage_name,
+            "progress": rounded,
+            "message": message,
+        })
         payload = {
             "stage": stage,
             "stage_name": stage_name,
-            "progress": round(progress, 1),
+            "progress": rounded,
             "message": message,
             "log": {
                 "level": log_level,
@@ -499,21 +579,64 @@ class DubbingAPI:
         }
         self._broadcast("onEngineUpdate", payload)
 
+    def _run_abortable_subprocess(self, cmd: list) -> tuple:
+        """Runs a subprocess and terminates it immediately if pipeline is cancelled."""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self._active_proc = proc
+        try:
+            while proc.poll() is None:
+                if self._is_aborted:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    raise InterruptedError("Cancelled by user")
+                time.sleep(0.2)
+            stdout, stderr = proc.communicate()
+            return proc.returncode, stdout, stderr
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+
     # -------------------------------------------------------------
     # JavaScript Callable Methods
     # -------------------------------------------------------------
+
+    def get_status(self) -> dict:
+        """Returns current backend pipeline status for UI state sync."""
+        alive = bool(self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted)
+        state = dict(self._job_state)
+        state["is_running"] = alive
+        return state
 
     def start_pipeline(self, options: dict) -> dict:
         """
         Receives parameters from UI and triggers pipeline in a background thread.
         """
-        if self._pipeline_thread and self._pipeline_thread.is_alive():
-            return {"error": "A dubbing job is already in progress."}
+        if self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted:
+            return {"error": "A dubbing job is already in progress.", "already_running": True}
 
         self._is_aborted = False
+        self._active_job_id += 1
+        job_seq = self._active_job_id
+        cancel_event = threading.Event()
+        self._current_cancel_event = cancel_event
+        self._job_state.update({
+            "is_running": True,
+            "stage": 1,
+            "stage_name": "Starting",
+            "progress": 0,
+            "message": "Initializing dubbing pipeline...",
+            "url": (options.get("url") or "").strip(),
+            "source_path": "",
+        })
         self._pipeline_thread = threading.Thread(
             target=self._run_pipeline_worker,
-            args=(options,),
+            args=(options, job_seq, cancel_event),
             daemon=True
         )
         self._pipeline_thread.start()
@@ -522,14 +645,27 @@ class DubbingAPI:
     def cancel_pipeline(self) -> dict:
         """Cancels any currently running dubbing pipeline."""
         self._is_aborted = True
+        self._job_state.update({
+            "is_running": False,
+            "stage_name": "Cancelled",
+            "progress": 0,
+            "message": "Operation cancelled by user.",
+        })
+        proc = self._active_proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         self._emit_progress(
             stage=1,
-            stage_name="Aborted",
+            stage_name="Cancelled",
             progress=0,
-            message="Pipeline cancellation requested by user.",
+            message="Operation cancelled by user.",
             log_level="WARN",
             log_text="Cancellation signal sent to pipeline engine."
         )
+        self._broadcast("onJobCancelled", {"message": "Operation cancelled by user."})
         return {"status": "cancelled"}
 
     def select_local_file(self) -> dict:
@@ -548,40 +684,148 @@ class DubbingAPI:
         except Exception as e:
             return {"error": str(e)}
 
-    def search_movies(self, query: str, limit: int = 8, proxy: str = None, offset: int = 0) -> dict:
-        """Searches online dramas and movies from the web using yt-dlp.
+    def _extract_youtubei_page(self, data: dict) -> tuple:
+        """Extracts video items and next continuation token from youtubei search JSON."""
+        videos = []
+        seen_ids = set()
+        next_cont = ""
 
-        `offset` skips that many results, so callers can page through results
-        (e.g. infinite scroll) by requesting successive windows.
-        """
+        def _runs_text(obj):
+            if not isinstance(obj, dict):
+                return ""
+            if "simpleText" in obj:
+                return obj["simpleText"]
+            runs = obj.get("runs")
+            if isinstance(runs, list):
+                return "".join(r.get("text", "") for r in runs if isinstance(r, dict))
+            return ""
+
+        def _walk(node):
+            nonlocal next_cont
+            if isinstance(node, dict):
+                if "videoRenderer" in node:
+                    v = node["videoRenderer"]
+                    vid_id = v.get("videoId") or ""
+                    if vid_id and vid_id not in seen_ids:
+                        seen_ids.add(vid_id)
+                        title = _runs_text(v.get("title")) or "Untitled Video"
+                        dur = _runs_text(v.get("lengthText")) or "Video"
+                        uploader = _runs_text(v.get("ownerText")) or _runs_text(v.get("shortBylineText")) or "Online"
+                        thumbs = v.get("thumbnail", {}).get("thumbnails") or []
+                        thumb = thumbs[-1].get("url") if thumbs else f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                        videos.append({
+                            "id": vid_id,
+                            "title": title,
+                            "url": f"https://www.youtube.com/watch?v={vid_id}",
+                            "thumbnail": thumb,
+                            "duration": dur,
+                            "uploader": uploader,
+                        })
+                    return
+                if not next_cont and "continuationItemRenderer" in node:
+                    token = (
+                        node["continuationItemRenderer"]
+                        .get("continuationEndpoint", {})
+                        .get("continuationCommand", {})
+                        .get("token")
+                    )
+                    if token:
+                        next_cont = token
+                    return
+                for val in node.values():
+                    _walk(val)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk(item)
+
+        _walk(data)
+        return videos, next_cont
+
+    def _search_youtube_fast(self, query: str, limit: int, proxies: dict, continuation: str = "") -> dict:
+        """Fast YouTube search using keep-alive innertube JSON endpoint."""
+        session = self._get_search_session()
+        payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241101.00.00",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            }
+        }
+        if continuation:
+            payload["continuation"] = continuation
+        else:
+            payload["query"] = query
+            payload["params"] = "EgIQAQ%3D%3D"  # Videos only
+
+        resp = session.post(
+            "https://www.youtube.com/youtubei/v1/search",
+            json=payload,
+            proxies=proxies or None,
+            timeout=8,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        videos, next_cont = self._extract_youtubei_page(data)
+        if not videos and not continuation:
+            return None
+        return {
+            "results": videos[:limit] if limit and not continuation else videos,
+            "count": len(videos),
+            "continuation": next_cont,
+            "has_more": bool(next_cont),
+        }
+
+    def search_movies(self, query: str, limit: int = 8, proxy: str = None, offset: int = 0, continuation: str = "") -> dict:
+        """Searches online dramas and movies quickly with keep-alive HTTP + TTL cache + yt-dlp fallback."""
         query = (query or "").strip()
-        if not query:
+        continuation = (continuation or "").strip()
+        if not query and not continuation:
             return {"results": [], "count": 0}
 
+        proxies = get_configured_proxies(proxy or "")
+        configured_proxy = proxies.get("https") or proxies.get("http") or ""
+        search_limit = min(max(int(limit), 1), 24)
+        search_offset = min(max(int(offset or 0), 0), 480)
+        cache_key = (query.lower(), search_limit, search_offset if not continuation else 0, continuation, configured_proxy)
+
+        now = time.time()
+        with self._search_lock:
+            cached = self._search_cache.get(cache_key)
+            if cached and (now - cached[0]) < 300.0:
+                return dict(cached[1])
+
+        # Fast path: YouTube innertube JSON (page 1 or continuation-based pagination)
+        if continuation or search_offset == 0:
+            try:
+                fast_res = self._search_youtube_fast(query, search_limit, proxies, continuation=continuation)
+                if fast_res and fast_res.get("results"):
+                    fast_res["offset"] = search_offset
+                    with self._search_lock:
+                        if len(self._search_cache) >= 64:
+                            oldest_key = min(self._search_cache, key=lambda k: self._search_cache[k][0])
+                            self._search_cache.pop(oldest_key, None)
+                        self._search_cache[cache_key] = (time.time(), dict(fast_res))
+                    return fast_res
+            except Exception:
+                pass
+
+        # Fallback path: yt-dlp flat extraction
         try:
             import yt_dlp
-            configured_proxy = proxy or os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")
-            if not configured_proxy:
-                for auto_p in get_configured_proxies():
-                    if auto_p:
-                        configured_proxy = auto_p
-                        break
-
             ydl_opts = {
                 "extract_flat": True,
                 "skip_download": True,
                 "quiet": True,
                 "no_warnings": True,
                 "noplaylist": True,
-                "socket_timeout": 15
+                "socket_timeout": 12
             }
             if configured_proxy:
                 ydl_opts["proxy"] = configured_proxy
 
-            search_limit = min(max(int(limit), 1), 20)
-            search_offset = min(max(int(offset or 0), 0), 480)
-            # yt-dlp has no native search offset: ask for offset+limit results and
-            # only materialise the requested window via playlist_items.
             search_target = f"ytsearch{search_offset + search_limit}:{query}"
             ydl_opts["playlist_items"] = f"{search_offset + 1}-{search_offset + search_limit}"
 
@@ -624,12 +868,18 @@ class DubbingAPI:
                         "uploader": e.get("uploader") or e.get("channel") or "Online"
                     })
 
-                return {
+                res_payload = {
                     "results": results,
                     "count": len(results),
                     "offset": search_offset,
                     "has_more": len(entries) >= search_limit and search_offset + search_limit < 500,
                 }
+                with self._search_lock:
+                    if len(self._search_cache) >= 64:
+                        oldest_key = min(self._search_cache, key=lambda k: self._search_cache[k][0])
+                        self._search_cache.pop(oldest_key, None)
+                    self._search_cache[cache_key] = (time.time(), dict(res_payload))
+                return res_payload
         except Exception as e:
             return {"error": str(e), "results": []}
 
@@ -777,10 +1027,12 @@ class DubbingAPI:
     # Background Pipeline Execution Engine
     # -------------------------------------------------------------
 
-    def _run_pipeline_worker(self, options: dict):
+    def _run_pipeline_worker(self, options: dict, job_seq: int = 0, cancel_event: threading.Event = None):
         """
         Executes all 6 pipeline stages in sequential non-blocking daemon thread.
         """
+        self._tls.job_seq = job_seq
+        self._tls.cancel_event = cancel_event
         url = options.get("url", "").strip()
         voice = options.get("voice", "km-KH-PisethNeural")
         whisper_model_name = options.get("whisper_model", "base")
@@ -816,6 +1068,7 @@ class DubbingAPI:
             if self._is_aborted:
                 return
 
+            self._job_state["source_path"] = os.path.abspath(source_video_path)
             self._broadcast("onSourceReady", {
                 "source_path": os.path.abspath(source_video_path),
                 "title": video_title,
@@ -887,6 +1140,7 @@ class DubbingAPI:
                 log_level="WARN",
                 log_text="Pipeline process successfully terminated."
             )
+            self._broadcast("onJobCancelled", {"message": "Operation cancelled by user."})
         except Exception as e:
             traceback.print_exc()
             err_msg = str(e)
@@ -902,6 +1156,9 @@ class DubbingAPI:
                 log_level="ERROR",
                 log_text=f"Fatal Exception: {err_msg}\n{traceback.format_exc()}"
             )
+        finally:
+            if not job_seq or job_seq == self._active_job_id:
+                self._job_state["is_running"] = False
 
     # -------------------------------------------------------------
     # Stage Implementation Details
@@ -1027,9 +1284,9 @@ class DubbingAPI:
             output_wav
         ]
 
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if proc.returncode != 0 or not os.path.isfile(output_wav):
-            raise RuntimeError(f"FFmpeg audio extraction failed:\n{proc.stderr}")
+        rc, _stdout, stderr = self._run_abortable_subprocess(cmd)
+        if rc != 0 or not os.path.isfile(output_wav):
+            raise RuntimeError(f"FFmpeg audio extraction failed:\n{stderr}")
 
         self._emit_progress(
             stage=2,
@@ -2015,9 +2272,9 @@ class DubbingAPI:
                 final_output_path
             ]
 
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        rc, _stdout, stderr = self._run_abortable_subprocess(cmd)
         # If duck mode failed (e.g. source has no audio stream), fallback to direct voice replacement
-        if proc.returncode != 0 and remux_mode == "duck":
+        if rc != 0 and remux_mode == "duck":
             self._emit_progress(
                 stage=6,
                 stage_name="Audio-Video Remux",
@@ -2038,10 +2295,10 @@ class DubbingAPI:
                 "-shortest",
                 final_output_path
             ]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            rc, _stdout, stderr = self._run_abortable_subprocess(cmd)
 
-        if proc.returncode != 0 or not os.path.isfile(final_output_path):
-            raise RuntimeError(f"FFmpeg remuxing failed:\n{proc.stderr}")
+        if rc != 0 or not os.path.isfile(final_output_path):
+            raise RuntimeError(f"FFmpeg remuxing failed:\n{stderr}")
 
         file_size_mb = os.path.getsize(final_output_path) / (1024 * 1024)
 

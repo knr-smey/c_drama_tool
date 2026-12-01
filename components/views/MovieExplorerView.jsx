@@ -15,9 +15,10 @@ const TRENDING_CHIPS = [
 
 export default function MovieExplorerView({
   onSelectMovieForDubbing,
+  onPreviewMovie,
   proxy = ''
 }) {
-  const [query, setQuery] = useState('一代名剑');
+  const [query, setQuery] = useState('chinese drama short');
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [results, setResults] = useState([]);
@@ -29,23 +30,30 @@ export default function MovieExplorerView({
   const activeQueryRef = useRef('');
   // Bumped on every new search so stale "load more" responses are discarded.
   const searchIdRef = useRef(0);
+  const abortRef = useRef(null);
+  const cacheRef = useRef(new Map());
   const busyRef = useRef(false);
-  // Next server-side offset (independent of deduped results.length).
+  // Next server-side offset & continuation token for fast pagination.
   const nextOffsetRef = useRef(0);
+  const continuationRef = useRef('');
   const [pageCount, setPageCount] = useState(0);
   const scrollRef = useRef(null);
   const sentinelRef = useRef(null);
 
   useEffect(() => {
-    // Initial fetch on mount
+    // Initial fetch on mount (only once; state persists across tab switches)
     handleSearch('chinese drama short');
+    return () => {
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, []);
 
-  const fetchPage = async (q, offset) => {
+  const fetchPage = async (q, offset, continuation = '', signal = undefined) => {
     const res = await fetch('/api/search_movies', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: q, limit: PAGE_SIZE, offset, proxy })
+      body: JSON.stringify({ query: q, limit: PAGE_SIZE, offset, continuation, proxy }),
+      signal,
     });
     const data = await res.json();
     if (data && data.error) throw new Error(data.error);
@@ -54,27 +62,61 @@ export default function MovieExplorerView({
 
   const handleSearch = async (searchQuery) => {
     const q = (searchQuery || query).trim();
-    if (!q || loading) return;
+    if (!q) return;
+
+    // Cancel any previous in-flight search so new queries start immediately
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     const searchId = ++searchIdRef.current;
     activeQueryRef.current = q;
+    setError(null);
+    setMoreError(null);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+
+    // Serve immediately from client memory cache if available
+    const cacheKey = `${q.toLowerCase()}::${proxy}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      busyRef.current = false;
+      setLoading(false);
+      setLoadingMore(false);
+      setResults(cached.results);
+      nextOffsetRef.current = cached.nextOffset;
+      continuationRef.current = cached.continuation;
+      setHasMore(cached.hasMore);
+      setPageCount(cached.pageCount);
+      return;
+    }
+
     busyRef.current = true;
     setLoading(true);
     setLoadingMore(false);
-    setError(null);
-    setMoreError(null);
     setHasMore(false);
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
 
     try {
-      const data = await fetchPage(q, 0);
+      const data = await fetchPage(q, 0, '', controller.signal);
       if (searchId !== searchIdRef.current) return;
       const page = data.results || [];
-      nextOffsetRef.current = PAGE_SIZE;
+      const nextCont = data.continuation || '';
+      const more = Boolean(data.has_more ?? (nextCont || page.length >= PAGE_SIZE));
+      nextOffsetRef.current = page.length || PAGE_SIZE;
+      continuationRef.current = nextCont;
       setPageCount(1);
       setResults(page);
-      setHasMore(data.has_more ?? page.length >= PAGE_SIZE);
+      setHasMore(more);
+      cacheRef.current.set(cacheKey, {
+        results: page,
+        nextOffset: nextOffsetRef.current,
+        continuation: nextCont,
+        hasMore: more,
+        pageCount: 1,
+      });
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       if (searchId !== searchIdRef.current) return;
       setError(err.message || 'Failed to search online videos');
       setResults([]);
@@ -96,16 +138,28 @@ export default function MovieExplorerView({
     setLoadingMore(true);
 
     try {
-      const data = await fetchPage(q, nextOffsetRef.current);
+      const data = await fetchPage(q, nextOffsetRef.current, continuationRef.current);
       if (searchId !== searchIdRef.current) return;
       const page = data.results || [];
-      nextOffsetRef.current += PAGE_SIZE;
+      const nextCont = data.continuation || '';
+      nextOffsetRef.current += page.length || PAGE_SIZE;
+      continuationRef.current = nextCont;
+      const more = Boolean(data.has_more ?? (nextCont || page.length >= PAGE_SIZE)) && page.length > 0;
       setPageCount((n) => n + 1);
       setResults((prev) => {
         const seen = new Set(prev.map((r) => r.id));
-        return prev.concat(page.filter((r) => r.id && !seen.has(r.id)));
+        const merged = prev.concat(page.filter((r) => r.id && !seen.has(r.id)));
+        const cacheKey = `${q.toLowerCase()}::${proxy}`;
+        cacheRef.current.set(cacheKey, {
+          results: merged,
+          nextOffset: nextOffsetRef.current,
+          continuation: nextCont,
+          hasMore: more,
+          pageCount: pageCount + 1,
+        });
+        return merged;
       });
-      setHasMore((data.has_more ?? page.length >= PAGE_SIZE) && page.length > 0);
+      setHasMore(more);
     } catch (err) {
       if (searchId !== searchIdRef.current) return;
       setMoreError(err.message || 'Failed to load more videos');
@@ -172,8 +226,7 @@ export default function MovieExplorerView({
 
           <button
             onClick={() => handleSearch()}
-            disabled={loading}
-            className="px-5 py-2.5 bg-dash-orange hover:bg-orange-600 disabled:opacity-50 text-white font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 shrink-0 shadow-md shadow-orange-500/25"
+            className="px-5 py-2.5 bg-dash-orange hover:bg-orange-600 text-white font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 shrink-0 shadow-md shadow-orange-500/25"
           >
             <Sparkles className="w-3.5 h-3.5 fill-white" />
             <span>{loading ? 'Searching...' : 'Search'}</span>
@@ -222,16 +275,30 @@ export default function MovieExplorerView({
                 key={item.id}
                 className="p-3.5 rounded-2xl border border-[#ebe7df] dark:border-[#242630] bg-white dark:bg-[#15161e] hover:border-orange-300 dark:hover:border-dash-orange transition-all flex flex-col justify-between space-y-3 group shadow-sm hover:shadow-md"
               >
-                {/* Thumbnail with overlay duration */}
+                {/* Thumbnail with overlay duration & preview button */}
                 <div className="relative aspect-video w-full bg-zinc-100 dark:bg-zinc-800 rounded-xl overflow-hidden border border-[#ebe7df] dark:border-[#242630]">
                   <img
                     src={item.thumbnail || `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`}
                     alt={item.title}
+                    loading="lazy"
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                     onError={(e) => {
                       e.target.src = 'https://placehold.co/320x180/f4f1ea/ff6b00?text=Drama';
                     }}
                   />
+                  {onPreviewMovie && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewMovie(item)}
+                      className="absolute inset-0 bg-black/0 group-hover:bg-black/35 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all"
+                      title="Preview Video"
+                    >
+                      <span className="px-3 py-1.5 rounded-full bg-black/80 text-white text-[11px] font-bold flex items-center gap-1.5 border border-white/20 shadow-lg backdrop-blur-xs">
+                        <Play className="w-3 h-3 fill-white" />
+                        Preview
+                      </span>
+                    </button>
+                  )}
                   <span className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-md bg-black/80 text-[10px] font-mono font-bold text-white backdrop-blur-xs">
                     {item.duration}
                   </span>

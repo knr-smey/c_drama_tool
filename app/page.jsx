@@ -10,7 +10,7 @@ import TimelineTrack from '@/components/TimelineTrack';
 import TerminalMonitor from '@/components/TerminalMonitor';
 import SuccessBanner from '@/components/SuccessBanner';
 import MovieSearchModal from '@/components/MovieSearchModal';
-import VideoPreview, { buildLocalPreviewUrl } from '@/components/VideoPreview';
+import VideoPreview, { buildLocalPreviewUrl, extractYouTubeId } from '@/components/VideoPreview';
 import VideoTheaterModal from '@/components/VideoTheaterModal';
 
 // Views
@@ -176,9 +176,41 @@ export default function Home() {
           console.error('Error handling SSE onJobError:', err);
         }
       });
+
+      eventSource.addEventListener('onJobCancelled', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          setIsRunning(false);
+          setSystemStatus('Ready');
+          setStageBadge('Cancelled');
+          setProgressPct(0);
+          setCurrentStage(0);
+          setStageHeadline((data && data.message) || 'Operation cancelled by user.');
+        } catch (err) {
+          console.error('Error handling SSE onJobCancelled:', err);
+        }
+      });
     } catch (err) {
       console.warn('SSE connection unavailable:', err);
     }
+
+    // Sync active backend job status on mount / HMR reload
+    fetch('/api/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && data.is_running) {
+          setIsRunning(true);
+          setSystemStatus('Processing');
+          if (data.stage) setCurrentStage(parseInt(data.stage, 10));
+          if (data.stage_name) setStageBadge(`Stage ${data.stage || ''}: ${data.stage_name}`);
+          if (data.message) setStageHeadline(data.message);
+          if (data.progress !== undefined) {
+            setProgressPct(Math.min(100, Math.max(0, Math.round(data.progress))));
+          }
+          if (data.source_path) setIngestedSourcePath(data.source_path);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       if (eventSource) eventSource.close();
@@ -242,8 +274,13 @@ export default function Home() {
       const data = await res.json();
       if (data && data.error) {
         appendLog('ERROR', data.error);
-        setIsRunning(false);
-        setSystemStatus('Ready');
+        if (data.already_running || String(data.error).toLowerCase().includes('already in progress')) {
+          setIsRunning(true);
+          setSystemStatus('Processing');
+        } else {
+          setIsRunning(false);
+          setSystemStatus('Ready');
+        }
       }
     } catch (err) {
       appendLog('ERROR', `API dispatch failed: ${err.message || err}`);
@@ -256,6 +293,12 @@ export default function Home() {
     try {
       appendLog('WARN', 'Cancellation requested by user...');
       await fetch('/api/cancel_pipeline', { method: 'POST' });
+      setIsRunning(false);
+      setSystemStatus('Ready');
+      setStageBadge('Cancelled');
+      setProgressPct(0);
+      setCurrentStage(0);
+      setStageHeadline('Operation cancelled by user.');
     } catch (err) {
       appendLog('ERROR', `Cancellation failed: ${err.message || err}`);
     }
@@ -396,6 +439,21 @@ export default function Home() {
     appendLog('SUCCESS', `Loaded "${movie.title}" [${movie.duration}] into Editor.`);
   };
 
+  const handlePreviewOnlineMovie = (movie) => {
+    const ytId = extractYouTubeId(movie?.url);
+    if (ytId) {
+      setTheaterMedia({
+        title: movie.title,
+        subtitle: `${movie.uploader || 'Online'} • ${movie.duration || ''}`,
+        kind: 'youtube',
+        ytId,
+        externalUrl: movie.url,
+      });
+    } else if (movie?.url) {
+      window.open(movie.url, '_blank');
+    }
+  };
+
   return (
     <div className="h-screen flex overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12] select-none font-sans text-zinc-900 dark:text-zinc-100 transition-colors duration-200">
       {/* 1. Sidebar Navigation Menu */}
@@ -421,9 +479,8 @@ export default function Home() {
           onQuit={handleQuit}
         />
 
-        {/* View Switcher */}
-        {activeTab === 'editor' && (
-          <main className="flex-1 flex overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]">
+        {/* View Switcher (keep Editor & Search mounted so video preview and search results persist across tabs) */}
+        <main className={activeTab === 'editor' ? 'flex-1 flex overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]' : 'hidden'}>
             {/* Left/Center Canvas: Greeting Stats + Video Preview + Timeline + Output Console */}
             <section className="flex-1 flex flex-col overflow-y-auto bg-[#f6f5f0] dark:bg-[#0c0d12] p-5 space-y-4">
               
@@ -593,14 +650,15 @@ export default function Home() {
               </div>
             </aside>
           </main>
-        )}
 
-        {activeTab === 'search' && (
+        {/* Keep MovieExplorerView mounted so search results & scroll position persist across tab switches */}
+        <div className={activeTab === 'search' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
           <MovieExplorerView
             onSelectMovieForDubbing={handleSelectMovieForDubbing}
+            onPreviewMovie={handlePreviewOnlineMovie}
             proxy={proxy}
           />
-        )}
+        </div>
 
         {activeTab === 'library' && (
           <MediaLibraryView

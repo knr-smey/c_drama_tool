@@ -74,6 +74,11 @@ def health():
     )
 
 
+@app.get("/api/status")
+def status():
+    return jsonify(api.get_status())
+
+
 @app.post("/api/start_pipeline")
 def start_pipeline():
     options = request.get_json(silent=True) or {}
@@ -89,10 +94,11 @@ def cancel_pipeline():
 def search_movies():
     data = request.get_json(silent=True) or {}
     query = data.get("query", "")
-    limit = data.get("limit", 8)
+    limit = data.get("limit", 12)
     proxy = data.get("proxy", "")
     offset = data.get("offset", 0)
-    return jsonify(api.search_movies(query, limit, proxy, offset))
+    continuation = data.get("continuation", "")
+    return jsonify(api.search_movies(query, limit, proxy, offset, continuation=continuation))
 
 
 @app.get("/api/list_library")

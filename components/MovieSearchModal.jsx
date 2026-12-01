@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { Search, Sparkles, X, Film, AlertCircle, AlertTriangle, User, Check } from 'lucide-react';
 
 const TRENDING = [
@@ -20,12 +20,29 @@ export default function MovieSearchModal({
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState([]);
   const [error, setError] = useState(null);
+  const abortRef = useRef(null);
+  const cacheRef = useRef(new Map());
+  const searchIdRef = useRef(0);
 
   if (!isOpen) return null;
 
   const handleSearch = async (searchQuery) => {
     const q = (searchQuery || query).trim();
-    if (!q || loading) return;
+    if (!q) return;
+
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const searchId = ++searchIdRef.current;
+
+    const cacheKey = `${q.toLowerCase()}::${proxy}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      setError(null);
+      setLoading(false);
+      setResults(cached);
+      return;
+    }
 
     setLoading(true);
     setError(null);
@@ -34,20 +51,28 @@ export default function MovieSearchModal({
       const res = await fetch('/api/search_movies', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, limit: 8, proxy })
+        body: JSON.stringify({ query: q, limit: 12, proxy }),
+        signal: controller.signal,
       });
       const data = await res.json();
+      if (searchId !== searchIdRef.current) return;
       if (data && data.error) {
         setError(data.error);
         setResults([]);
       } else {
-        setResults((data && data.results) || []);
+        const list = (data && data.results) || [];
+        setResults(list);
+        cacheRef.current.set(cacheKey, list);
       }
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (searchId !== searchIdRef.current) return;
       setError(err.message || 'Failed to search online videos');
       setResults([]);
     } finally {
-      setLoading(false);
+      if (searchId === searchIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -98,8 +123,7 @@ export default function MovieSearchModal({
             </div>
             <button
               onClick={() => handleSearch()}
-              disabled={loading}
-              className="px-4 py-2.5 bg-dash-orange hover:bg-orange-600 disabled:opacity-50 text-white font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 shrink-0 shadow-sm shadow-orange-500/25"
+              className="px-4 py-2.5 bg-dash-orange hover:bg-orange-600 text-white font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 shrink-0 shadow-sm shadow-orange-500/25"
             >
               <Sparkles className="w-3.5 h-3.5 fill-white" />
               <span>{loading ? 'Searching...' : 'Search'}</span>
