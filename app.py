@@ -419,21 +419,130 @@ def get_configured_proxies(user_proxy: str = "") -> dict:
 
 
 
-def apply_ytdlp_auth(ydl_opts: dict) -> dict:
-    """Adds browser cookies to yt-dlp options when configured in .env.
+_JS_RUNTIME_CACHE = {}
+
+
+def detect_js_runtimes() -> dict:
+    """Finds a JavaScript runtime for yt-dlp's YouTube challenge solver.
+
+    yt-dlp only looks for deno by default, and the desktop app's PATH often
+    misses user installs like ~/.local/node/bin or ~/.bun/bin.
+    """
+    if "value" in _JS_RUNTIME_CACHE:
+        return _JS_RUNTIME_CACHE["value"]
+    home = os.path.expanduser("~")
+    extra_dirs = [
+        os.path.join(home, ".deno", "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, ".local", "node", "bin"),
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".volta", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    search_path = os.pathsep.join([os.environ.get("PATH", "")] + extra_dirs)
+    found = {}
+    for name in ("deno", "node", "bun"):
+        exe = shutil.which(name, path=search_path)
+        if exe:
+            found[name] = {"path": exe}
+    _JS_RUNTIME_CACHE["value"] = found
+    return found
+
+
+# Browser cookies read once and kept in memory, so macOS asks for the Keychain
+# ("Chrome Safe Storage") at most once per app run instead of on every
+# download and preview. Never written to disk.
+_BROWSER_COOKIES = {"spec": None, "jar": None, "ts": 0.0}
+_BROWSER_COOKIES_LOCK = threading.Lock()
+_BROWSER_COOKIES_TTL = 6 * 3600
+
+
+def _browser_cookie_spec() -> tuple:
+    browser = os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+    if not browser:
+        return None
+    name, _, profile = browser.partition(":")
+    return (name.strip().lower(), profile.strip() or None)
+
+
+def resolve_cookies_file(cookies_file: str = "") -> str:
+    """Returns an existing Netscape cookies.txt path from the request or .env.
+
+    An explicit file chosen in the UI wins over YTDLP_COOKIES_FILE, so users can
+    avoid the macOS Keychain prompt and the "cookies rotated" browser problem.
+    """
+    for raw in (cookies_file, os.environ.get("YTDLP_COOKIES_FILE", "")):
+        path = (raw or "").strip()
+        if not path:
+            continue
+        expanded = os.path.expanduser(path)
+        if os.path.isfile(expanded):
+            return expanded
+    return ""
+
+
+def _describe_jar(jar, source: str) -> str:
+    yt = [c for c in jar if c.domain.endswith("youtube.com")]
+    signed_in = any(c.name in ("SAPISID", "__Secure-3PAPISID", "LOGIN_INFO") for c in yt)
+    return (f"Cookies from {source}: {len(jar)} total, {len(yt)} for YouTube, "
+            f"{'signed in' if signed_in else 'NOT signed in to YouTube'}.")
+
+
+def attach_browser_cookies(ydl, cookies_file: str = "") -> str:
+    """Gives a YoutubeDL instance a copy of the cached browser cookies.
+
+    Reads the browser (one Keychain prompt) only on first use or after the TTL.
+    Does nothing when a cookies.txt file is configured or no browser is set.
+    Returns a one-line summary for the activity log.
+    """
+    if ydl.params.get("cookiefile") or resolve_cookies_file(cookies_file):
+        try:
+            return _describe_jar(ydl.cookiejar, "cookies file")
+        except Exception as e:
+            return f"Cookies file could not be read: {e}"
+    spec = _browser_cookie_spec()
+    if not spec:
+        return "No cookies configured (YouTube may ask for a bot check)."
+    from yt_dlp.cookies import extract_cookies_from_browser, YoutubeDLCookieJar
+
+    with _BROWSER_COOKIES_LOCK:
+        cache = _BROWSER_COOKIES
+        fresh = cache["jar"] is not None and cache["spec"] == spec \
+            and time.time() - cache["ts"] < _BROWSER_COOKIES_TTL
+        if not fresh:
+            jar = extract_cookies_from_browser(spec[0], spec[1])
+            # Only cache a jar that actually holds cookies, so a denied Keychain
+            # prompt is retried next time instead of being remembered.
+            if len(jar) > 0:
+                cache.update(spec=spec, jar=jar, ts=time.time())
+            else:
+                ydl.cookiejar = jar
+                return (f"Read 0 cookies from {spec[0]}: the Keychain was denied "
+                        f"or the cookies could not be decrypted.")
+        copy = YoutubeDLCookieJar()
+        for cookie in cache["jar"]:
+            copy.set_cookie(cookie)
+    ydl.cookiejar = copy
+    return _describe_jar(copy, spec[0] + (f" ({spec[1]})" if spec[1] else ""))
+
+
+def apply_ytdlp_auth(ydl_opts: dict, cookies_file: str = "") -> dict:
+    """Adds auth to yt-dlp options.
 
     YouTube often answers "Sign in to confirm you're not a bot" for anonymous
-    requests; passing cookies from a signed-in browser avoids that.
+    requests; passing cookies from a signed-in browser or a cookies.txt avoids
+    that. Priority: explicit cookies_file > YTDLP_COOKIES_FILE > browser cookies.
       YTDLP_COOKIES_FROM_BROWSER=chrome   (or firefox, edge, brave, safari, chrome:Profile 1)
       YTDLP_COOKIES_FILE=/path/to/cookies.txt   (Netscape format)
     """
-    cookie_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
-    browser = os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip()
-    if cookie_file and os.path.isfile(os.path.expanduser(cookie_file)):
-        ydl_opts["cookiefile"] = os.path.expanduser(cookie_file)
-    elif browser:
-        name, _, profile = browser.partition(":")
-        ydl_opts["cookiesfrombrowser"] = (name.strip().lower(), profile.strip() or None, None, None)
+    cookie_path = resolve_cookies_file(cookies_file)
+    if cookie_path:
+        ydl_opts["cookiefile"] = cookie_path
+    # Browser cookies are attached per instance by attach_browser_cookies().
+    runtimes = detect_js_runtimes()
+    if runtimes:
+        ydl_opts["js_runtimes"] = runtimes
     return ydl_opts
 
 
@@ -442,9 +551,14 @@ def friendly_download_error(err: Exception) -> str:
     msg = str(err)
     low = msg.lower()
     if "confirm you" in low and "bot" in low:
-        return ("YouTube blocked this download (\"confirm you're not a bot\"). "
-                "Sign in to YouTube in Chrome, then add YTDLP_COOKIES_FROM_BROWSER=chrome "
-                "to the .env file and restart the app.")
+        if os.environ.get("YTDLP_COOKIES_FROM_BROWSER") or os.environ.get("YTDLP_COOKIES_FILE"):
+            return ("YouTube bot check: your browser cookies were rejected for this video "
+                    "(YouTube rotates them while Chrome is open). Quit Chrome completely and retry, "
+                    "sign in to YouTube in Chrome again, or export a fresh cookies.txt and set "
+                    "YTDLP_COOKIES_FILE in .env. A proxy/VPN in Settings may also help.")
+        return ("YouTube bot check: set YTDLP_COOKIES_FROM_BROWSER=chrome (Chrome signed in to "
+                "YouTube) in .env, or export a cookies.txt and set YTDLP_COOKIES_FILE, then restart "
+                "the app. A proxy/VPN in Settings may also help.")
     if "sign in to confirm your age" in low or "age-restricted" in low:
         return "This video is age-restricted. Set YTDLP_COOKIES_FROM_BROWSER in .env (signed-in browser) to download it."
     if "private video" in low or "members-only" in low or "join this channel" in low:
@@ -852,7 +966,7 @@ class DubbingAPI:
             "has_more": bool(next_cont),
         }
 
-    def search_movies(self, query: str, limit: int = 8, proxy: str = None, offset: int = 0, continuation: str = "") -> dict:
+    def search_movies(self, query: str, limit: int = 8, proxy: str = None, offset: int = 0, continuation: str = "", cookies_file: str = "") -> dict:
         """Searches online dramas and movies quickly with keep-alive HTTP + TTL cache + yt-dlp fallback."""
         query = (query or "").strip()
         continuation = (continuation or "").strip()
@@ -899,11 +1013,13 @@ class DubbingAPI:
             }
             if configured_proxy:
                 ydl_opts["proxy"] = configured_proxy
+            apply_ytdlp_auth(ydl_opts, cookies_file)
 
             search_target = f"ytsearch{search_offset + search_limit}:{query}"
             ydl_opts["playlist_items"] = f"{search_offset + 1}-{search_offset + search_limit}"
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                attach_browser_cookies(ydl, cookies_file)
                 info = ydl.extract_info(search_target, download=False)
                 entries = info.get("entries", []) if info else []
 
@@ -957,7 +1073,7 @@ class DubbingAPI:
         except Exception as e:
             return {"error": str(e), "results": []}
 
-    def resolve_preview(self, url: str, proxy: str = "") -> dict:
+    def resolve_preview(self, url: str, proxy: str = "", cookies_file: str = "") -> dict:
         """Resolves a direct playable media stream URL and metadata for an online video."""
         target = (url or "").strip()
         if not target:
@@ -984,9 +1100,10 @@ class DubbingAPI:
             }
             if configured_proxy:
                 ydl_opts["proxy"] = configured_proxy
-            apply_ytdlp_auth(ydl_opts)
+            apply_ytdlp_auth(ydl_opts, cookies_file)
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                attach_browser_cookies(ydl, cookies_file)
                 info = ydl.extract_info(target, download=False)
                 if not info:
                     return {"error": "Could not resolve video stream"}
@@ -1100,7 +1217,10 @@ class DubbingAPI:
                 log_level="INFO",
                 log_text=f"Preparing source: {url}",
             )
-            source_path, title, duration = self._stage_1_ingest(url, item_dir, (options.get("proxy") or "").strip())
+            source_path, title, duration = self._stage_1_ingest(
+                url, item_dir, (options.get("proxy") or "").strip(),
+                (options.get("cookies_file") or "").strip(),
+            )
 
             # Give the item folder a readable name derived from the title.
             safe_title = sanitize_filename(title)[:40] or "video"
@@ -1335,6 +1455,7 @@ class DubbingAPI:
         speech_rate = options.get("speech_rate", "+0%")
         remux_mode = options.get("remux_mode", "replace")
         proxy = options.get("proxy", "").strip()
+        cookies_file = (options.get("cookies_file") or "").strip()
         gemini_api_key = options.get("gemini_api_key", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
         audio_delay_ms = float(options.get("audio_delay_ms", 250))
         production_mode = options.get("production_mode", "direct")
@@ -1362,7 +1483,7 @@ class DubbingAPI:
             # =========================================================
             # STAGE 1: Media Ingestion (yt-dlp or local file)
             # =========================================================
-            source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir, proxy)
+            source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir, proxy, cookies_file)
             if self._is_aborted:
                 return
             if title_override:
@@ -1628,7 +1749,7 @@ class DubbingAPI:
     # Stage Implementation Details
     # -------------------------------------------------------------
 
-    def _stage_1_ingest(self, target_url: str, stem_dir: str, proxy: str = ""):
+    def _stage_1_ingest(self, target_url: str, stem_dir: str, proxy: str = "", cookies_file: str = ""):
         """Downloads video using yt-dlp or copies local video file."""
         self._emit_progress(
             stage=1,
@@ -1699,7 +1820,7 @@ class DubbingAPI:
         configured_proxy = get_configured_proxies(proxy).get("https", "")
         if configured_proxy:
             ydl_opts['proxy'] = configured_proxy
-        apply_ytdlp_auth(ydl_opts)
+        apply_ytdlp_auth(ydl_opts, cookies_file)
 
         self._emit_progress(
             stage=1,
@@ -1712,6 +1833,15 @@ class DubbingAPI:
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             try:
+                cookie_note = attach_browser_cookies(ydl, cookies_file)
+                self._emit_progress(
+                    stage=1,
+                    stage_name="Media Ingestion",
+                    progress=8.0,
+                    message="Connecting to the website...",
+                    log_level="INFO",
+                    log_text=cookie_note,
+                )
                 info = ydl.extract_info(target_url, download=True)
             except yt_dlp.utils.DownloadError as e:
                 raise RuntimeError(friendly_download_error(e)) from e
@@ -2639,9 +2769,11 @@ class DubbingAPI:
             ]
 
         def _humanize_khmer_script(text: str) -> str:
-            # Inserts subtle breathing pauses at sentence boundaries
-            t = re.sub(r'([។!?])\s*', r'\1 , ', text)
-            t = re.sub(r',\s*,+', ', ', t)
+            # Gives each sentence its own breath by spacing sentence boundaries.
+            # Never add commas: Edge TTS's Khmer voice returns no audio for text
+            # like "បងប្រុស! ," (a comma after ! ? ។), so those lines failed.
+            t = re.sub(r'([។!?])\s*(?=\S)', r'\1 ', text.strip())
+            t = re.sub(r'\s{2,}', ' ', t)
             return t.strip()
 
         for group in groups:
@@ -2676,9 +2808,9 @@ class DubbingAPI:
             speech_input = _humanize_khmer_script(km_text) if vocal_enhancer != "raw" else km_text
 
             # Asynchronously synthesize mp3 via edge-tts with automatic retry
-            async def _synthesize():
+            async def _synthesize(text: str):
                 communicate = edge_tts.Communicate(
-                    speech_input, voice=voice, rate=rate, pitch=pitch_val, proxy=edge_proxy
+                    text, voice=voice, rate=rate, pitch=pitch_val, proxy=edge_proxy
                 )
                 await communicate.save(speech_path)
 
@@ -2712,15 +2844,24 @@ class DubbingAPI:
             if gemini_api_key and not is_natural:
                 standard_voice_lines += len(group)
 
-            for attempt in range(0 if success else 3):
+            # Edge TTS sometimes returns "NoAudioReceived" at random or when it is
+            # throttling: retry with growing waits, and from the 3rd try send the
+            # plain translated text in case the prepared version was refused.
+            for attempt in range(0 if success else 5):
+                text_to_speak = speech_input if attempt < 2 else km_text
                 try:
-                    asyncio.run(_synthesize())
+                    if os.path.isfile(speech_path):
+                        os.remove(speech_path)
+                    asyncio.run(_synthesize(text_to_speak))
                     if os.path.isfile(speech_path) and os.path.getsize(speech_path) > 0:
                         success = True
                         break
+                except InterruptedError:
+                    raise
                 except Exception as e:
                     last_error = e
-                    time.sleep(0.5)
+                if attempt < 4:
+                    self._pause(1.5 * (attempt + 1))
 
             pct = 62.0 + ((idx + 1) / total_segs) * 22.0  # Spans 62% - 84%
 

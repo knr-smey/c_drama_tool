@@ -26,6 +26,9 @@ PORT = int(os.environ.get("SOMRAIYLG_PORT", "8080"))
 UPLOAD_DIR = os.path.join(OUTPUT_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+COOKIES_DIR = os.path.join(OUTPUT_DIR, ".cookies")
+os.makedirs(COOKIES_DIR, exist_ok=True)
+
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024  # 4 GB uploads
 
@@ -152,7 +155,10 @@ def search_movies():
     proxy = data.get("proxy", "")
     offset = data.get("offset", 0)
     continuation = data.get("continuation", "")
-    return jsonify(api.search_movies(query, limit, proxy, offset, continuation=continuation))
+    cookies_file = data.get("cookies_file", "")
+    return jsonify(api.search_movies(
+        query, limit, proxy, offset, continuation=continuation, cookies_file=cookies_file
+    ))
 
 
 @app.get("/api/list_library")
@@ -211,12 +217,29 @@ def upload():
     return jsonify({"path": os.path.abspath(dest), "filename": safe_name})
 
 
+@app.post("/api/upload_cookies")
+def upload_cookies():
+    """Saves a Netscape cookies.txt uploaded from the browser UI."""
+    if "file" not in request.files:
+        return jsonify({"error": "No file part in request"}), 400
+    upload_file = request.files["file"]
+    if not upload_file.filename:
+        return jsonify({"error": "Empty filename"}), 400
+    if not upload_file.filename.lower().endswith(".txt"):
+        return jsonify({"error": "Please choose a Netscape cookies.txt file"}), 400
+
+    dest = os.path.join(COOKIES_DIR, "youtube_cookies.txt")
+    upload_file.save(dest)
+    return jsonify({"path": os.path.abspath(dest), "filename": upload_file.filename})
+
+
 @app.post("/api/resolve_preview")
 def resolve_preview():
     data = request.get_json(silent=True) or {}
     url = data.get("url", "")
     proxy = data.get("proxy", "")
-    return jsonify(api.resolve_preview(url, proxy))
+    cookies_file = data.get("cookies_file", "")
+    return jsonify(api.resolve_preview(url, proxy, cookies_file))
 
 
 @app.get("/api/preview_video")

@@ -1,22 +1,24 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Search, Sparkles, Film, User, Check, Play, Download, ExternalLink, AlertTriangle } from 'lucide-react';
+import { Search, Sparkles, Film, User, Check, Play, Download, ExternalLink, AlertTriangle, BadgeCheck } from 'lucide-react';
+import {
+  DRAMA_CATEGORIES,
+  OFFICIAL_CHANNELS,
+  FULL_SERIES_LABEL,
+  zhLabel,
+  isOfficialUploader,
+  withFullSeries,
+  officialFirst,
+} from '@/lib/dramaSearch';
 
 const PAGE_SIZE = 12;
-
-const TRENDING_CHIPS = [
-  { label: '⚔️ 一代名剑 (Master Sword)', query: '一代名剑' },
-  { label: '🎬 Short Drama (短剧)', query: 'chinese drama short recap' },
-  { label: '👑 CEO Romance (霸道总裁)', query: '霸道总裁 short drama' },
-  { label: '🥋 Wuxia Martial Arts (武侠修仙)', query: 'wuxia martial arts drama' },
-  { label: '⚡ Viral Revenge Drama (逆袭短剧)', query: '逆袭短剧 drama' },
-];
 
 export default function MovieExplorerView({
   onDownloadMovie,
   onPreviewMovie,
-  proxy = ''
+  proxy = '',
+  cookiesFile = ''
 }) {
   const [query, setQuery] = useState('chinese drama short');
   const [loading, setLoading] = useState(false);
@@ -25,6 +27,10 @@ export default function MovieExplorerView({
   const [error, setError] = useState(null);
   const [moreError, setMoreError] = useState(null);
   const [hasMore, setHasMore] = useState(false);
+  // "Full series only" appends 全集 (full series) to every search.
+  const [fullSeriesOnly, setFullSeriesOnly] = useState(false);
+  // English meaning of the preset that filled the search box, shown under it.
+  const [presetHint, setPresetHint] = useState('');
 
   // The query the current results belong to (the input box may have been edited since).
   const activeQueryRef = useRef('');
@@ -52,7 +58,7 @@ export default function MovieExplorerView({
     const res = await fetch('/api/search_movies', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: q, limit: PAGE_SIZE, offset, continuation, proxy }),
+      body: JSON.stringify({ query: q, limit: PAGE_SIZE, offset, continuation, proxy, cookies_file: cookiesFile }),
       signal,
     });
     const data = await res.json();
@@ -60,8 +66,8 @@ export default function MovieExplorerView({
     return data || {};
   };
 
-  const handleSearch = async (searchQuery) => {
-    const q = (searchQuery || query).trim();
+  const handleSearch = async (searchQuery, fullOnly = fullSeriesOnly) => {
+    const q = withFullSeries(searchQuery || query, fullOnly);
     if (!q) return;
 
     // Cancel any previous in-flight search so new queries start immediately
@@ -78,7 +84,7 @@ export default function MovieExplorerView({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
 
     // Serve immediately from client memory cache if available
-    const cacheKey = `${q.toLowerCase()}::${proxy}`;
+        const cacheKey = `${q.toLowerCase()}::${proxy}::${cookiesFile}`;
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
       busyRef.current = false;
@@ -100,7 +106,7 @@ export default function MovieExplorerView({
     try {
       const data = await fetchPage(q, 0, '', controller.signal);
       if (searchId !== searchIdRef.current) return;
-      const page = data.results || [];
+      const page = officialFirst(data.results || []);
       const nextCont = data.continuation || '';
       const more = Boolean(data.has_more ?? (nextCont || page.length >= PAGE_SIZE));
       nextOffsetRef.current = page.length || PAGE_SIZE;
@@ -140,7 +146,7 @@ export default function MovieExplorerView({
     try {
       const data = await fetchPage(q, nextOffsetRef.current, continuationRef.current);
       if (searchId !== searchIdRef.current) return;
-      const page = data.results || [];
+      const page = officialFirst(data.results || []);
       const nextCont = data.continuation || '';
       nextOffsetRef.current += page.length || PAGE_SIZE;
       continuationRef.current = nextCont;
@@ -149,7 +155,7 @@ export default function MovieExplorerView({
       setResults((prev) => {
         const seen = new Set(prev.map((r) => r.id));
         const merged = prev.concat(page.filter((r) => r.id && !seen.has(r.id)));
-        const cacheKey = `${q.toLowerCase()}::${proxy}`;
+    const cacheKey = `${q.toLowerCase()}::${proxy}::${cookiesFile}`;
         cacheRef.current.set(cacheKey, {
           results: merged,
           nextOffset: nextOffsetRef.current,
@@ -169,7 +175,7 @@ export default function MovieExplorerView({
         setLoadingMore(false);
       }
     }
-  }, [hasMore, moreError, pageCount, proxy]);
+  }, [hasMore, moreError, pageCount, proxy, cookiesFile]);
 
   // Load the next page when the bottom sentinel scrolls into view.
   useEffect(() => {
@@ -186,10 +192,20 @@ export default function MovieExplorerView({
     return () => observer.disconnect();
   }, [loadMore, hasMore, loading]);
 
-  const handleQuick = (kw) => {
-    setQuery(kw);
-    handleSearch(kw);
+  const handleQuick = (preset) => {
+    setQuery(preset.query);
+    setPresetHint(`${preset.zh} (${preset.en})`);
+    handleSearch(preset.query);
   };
+
+  const toggleFullSeries = () => {
+    const next = !fullSeriesOnly;
+    setFullSeriesOnly(next);
+    if (query.trim()) handleSearch(query, next);
+  };
+
+  const chipClass =
+    'px-3 py-1 rounded-xl bg-[#faf9f5] dark:bg-[#1a1c24] hover:bg-orange-50 dark:hover:bg-orange-950/40 hover:border-orange-300 dark:hover:border-dash-orange text-zinc-700 dark:text-zinc-300 hover:text-dash-orange border border-[#e5e1d8] dark:border-[#2a2d39] transition-colors text-[11px] font-mono shadow-2xs';
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12] p-6 space-y-5 transition-colors duration-200">
@@ -214,7 +230,10 @@ export default function MovieExplorerView({
             <input
               type="text"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPresetHint('');
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleSearch();
               }}
@@ -233,16 +252,43 @@ export default function MovieExplorerView({
           </button>
         </div>
 
-        {/* Trending Chips */}
+        {/* English meaning of a Chinese preset + full-series toggle */}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 min-h-[1rem]">
+            {presetHint && (
+              <>Searching: <span className="text-dash-orange font-bold">{presetHint}</span></>
+            )}
+          </span>
+          <label className="flex items-center gap-2 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={fullSeriesOnly}
+              onChange={toggleFullSeries}
+              className="accent-[#ff6b00]"
+            />
+            {FULL_SERIES_LABEL}
+          </label>
+        </div>
+
+        {/* Chinese drama categories */}
         <div className="flex items-center gap-1.5 flex-wrap text-xs">
-          <span className="text-zinc-400 dark:text-zinc-500 font-mono text-[11px] mr-1">Trending:</span>
-          {TRENDING_CHIPS.map((chip, idx) => (
-            <button
-              key={idx}
-              onClick={() => handleQuick(chip.query)}
-              className="px-3 py-1 rounded-xl bg-[#faf9f5] dark:bg-[#1a1c24] hover:bg-orange-50 dark:hover:bg-orange-950/40 hover:border-orange-300 dark:hover:border-dash-orange text-zinc-700 dark:text-zinc-300 hover:text-dash-orange border border-[#e5e1d8] dark:border-[#2a2d39] transition-colors text-[11px] font-mono shadow-2xs"
-            >
-              {chip.label}
+          <span className="text-zinc-400 dark:text-zinc-500 font-mono text-[11px] mr-1">Categories:</span>
+          {DRAMA_CATEGORIES.map((preset) => (
+            <button key={preset.query} onClick={() => handleQuick(preset)} className={chipClass}>
+              {zhLabel(preset)}
+            </button>
+          ))}
+        </div>
+
+        {/* Official channels (free, licensed full episodes) */}
+        <div className="flex items-center gap-1.5 flex-wrap text-xs">
+          <span className="text-zinc-400 dark:text-zinc-500 font-mono text-[11px] mr-1 flex items-center gap-1">
+            <BadgeCheck className="w-3.5 h-3.5 text-emerald-500" />
+            Official channels (free):
+          </span>
+          {OFFICIAL_CHANNELS.map((ch) => (
+            <button key={ch.en} onClick={() => handleQuick(ch)} className={chipClass}>
+              {ch.zh} ({ch.en})
             </button>
           ))}
         </div>
@@ -314,8 +360,17 @@ export default function MovieExplorerView({
                   </h4>
                   <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400 font-mono">
                     <span className="truncate flex items-center gap-1">
-                      <User className="w-3 h-3 text-dash-orange" />
-                      {item.uploader}
+                      {isOfficialUploader(item.uploader) ? (
+                        <BadgeCheck className="w-3 h-3 text-emerald-500 shrink-0" title="Official channel" />
+                      ) : (
+                        <User className="w-3 h-3 text-dash-orange shrink-0" />
+                      )}
+                      <span className="truncate">{item.uploader}</span>
+                      {isOfficialUploader(item.uploader) && (
+                        <span className="shrink-0 px-1.5 py-px rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 text-[9px] font-bold">
+                          OFFICIAL
+                        </span>
+                      )}
                     </span>
                     <a
                       href={item.url}

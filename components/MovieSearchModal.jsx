@@ -1,20 +1,18 @@
 'use client';
 
 import React, { useState, useRef } from 'react';
-import { Search, Sparkles, X, Film, AlertCircle, AlertTriangle, User, Check } from 'lucide-react';
+import { Search, Sparkles, X, Film, AlertCircle, AlertTriangle, User, Check, BadgeCheck } from 'lucide-react';
+import { DRAMA_CATEGORIES, OFFICIAL_CHANNELS, zhLabel, isOfficialUploader, officialFirst } from '@/lib/dramaSearch';
 
-const TRENDING = [
-  { label: '⚔️ 一代名剑', query: '一代名剑' },
-  { label: '🎬 Short Drama (短剧)', query: 'chinese drama short recap' },
-  { label: '👑 CEO Romance', query: '霸道总裁 short drama' },
-  { label: '🥋 Wuxia Martial Arts', query: 'wuxia martial arts drama' },
-];
+// Compact set of presets for the modal (full list lives in the Drama Explorer).
+const TRENDING = DRAMA_CATEGORIES.slice(0, 6);
 
 export default function MovieSearchModal({
   isOpen,
   onClose,
   onSelectMovie,
-  proxy = ''
+  proxy = '',
+  cookiesFile = ''
 }) {
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -23,6 +21,8 @@ export default function MovieSearchModal({
   const abortRef = useRef(null);
   const cacheRef = useRef(new Map());
   const searchIdRef = useRef(0);
+  // English meaning of the Chinese preset that filled the search box.
+  const [presetHint, setPresetHint] = useState('');
 
   if (!isOpen) return null;
 
@@ -35,7 +35,7 @@ export default function MovieSearchModal({
     abortRef.current = controller;
     const searchId = ++searchIdRef.current;
 
-    const cacheKey = `${q.toLowerCase()}::${proxy}`;
+    const cacheKey = `${q.toLowerCase()}::${proxy}::${cookiesFile}`;
     const cached = cacheRef.current.get(cacheKey);
     if (cached) {
       setError(null);
@@ -51,7 +51,7 @@ export default function MovieSearchModal({
       const res = await fetch('/api/search_movies', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q, limit: 12, proxy }),
+        body: JSON.stringify({ query: q, limit: 12, proxy, cookies_file: cookiesFile }),
         signal: controller.signal,
       });
       const data = await res.json();
@@ -60,7 +60,7 @@ export default function MovieSearchModal({
         setError(data.error);
         setResults([]);
       } else {
-        const list = (data && data.results) || [];
+        const list = officialFirst((data && data.results) || []);
         setResults(list);
         cacheRef.current.set(cacheKey, list);
       }
@@ -76,9 +76,10 @@ export default function MovieSearchModal({
     }
   };
 
-  const handleQuick = (kw) => {
-    setQuery(kw);
-    handleSearch(kw);
+  const handleQuick = (preset) => {
+    setQuery(preset.query);
+    setPresetHint(`${preset.zh} (${preset.en})`);
+    handleSearch(preset.query);
   };
 
   return (
@@ -112,7 +113,10 @@ export default function MovieSearchModal({
               <input
                 type="text"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setPresetHint('');
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleSearch();
                 }}
@@ -132,16 +136,38 @@ export default function MovieSearchModal({
 
           <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
             <span className="text-zinc-400 dark:text-zinc-500 font-mono text-[10px]">Trending:</span>
-            {TRENDING.map((t, idx) => (
+            {TRENDING.map((t) => (
               <button
-                key={idx}
-                onClick={() => handleQuick(t.query)}
+                key={t.query}
+                onClick={() => handleQuick(t)}
                 className="px-2.5 py-1 rounded-xl bg-white dark:bg-[#1a1c24] hover:bg-orange-50 dark:hover:bg-orange-950/40 text-zinc-700 dark:text-zinc-300 hover:text-dash-orange border border-[#e5e1d8] dark:border-[#2a2d39] transition-colors font-mono text-[11px] shadow-2xs"
               >
-                {t.label}
+                {zhLabel(t)}
               </button>
             ))}
           </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+            <span className="text-zinc-400 dark:text-zinc-500 font-mono text-[10px] flex items-center gap-1">
+              <BadgeCheck className="w-3 h-3 text-emerald-500" />
+              Official (free):
+            </span>
+            {OFFICIAL_CHANNELS.map((ch) => (
+              <button
+                key={ch.en}
+                onClick={() => handleQuick(ch)}
+                className="px-2.5 py-1 rounded-xl bg-white dark:bg-[#1a1c24] hover:bg-orange-50 dark:hover:bg-orange-950/40 text-zinc-700 dark:text-zinc-300 hover:text-dash-orange border border-[#e5e1d8] dark:border-[#2a2d39] transition-colors font-mono text-[11px] shadow-2xs"
+              >
+                {ch.zh} ({ch.en})
+              </button>
+            ))}
+          </div>
+
+          {presetHint && (
+            <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+              Searching: <span className="text-dash-orange font-bold">{presetHint}</span>
+            </div>
+          )}
         </div>
 
         {/* Results Container */}
@@ -194,8 +220,17 @@ export default function MovieSearchModal({
                           {item.title}
                         </h4>
                         <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-1 flex items-center gap-1 font-mono">
-                          <User className="w-2.5 h-2.5 text-dash-orange" />
+                          {isOfficialUploader(item.uploader) ? (
+                            <BadgeCheck className="w-2.5 h-2.5 text-emerald-500 shrink-0" />
+                          ) : (
+                            <User className="w-2.5 h-2.5 text-dash-orange shrink-0" />
+                          )}
                           <span className="truncate">{item.uploader}</span>
+                          {isOfficialUploader(item.uploader) && (
+                            <span className="shrink-0 px-1 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 text-[9px] font-bold">
+                              OFFICIAL
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>

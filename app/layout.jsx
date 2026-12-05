@@ -9,6 +9,11 @@ export default function RootLayout({ children }) {
   return (
     <html lang="en">
       <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `try{var t=localStorage.getItem('somraiylg_theme')||'dark';if(t==='dark'){document.documentElement.classList.add('dark');}else{document.documentElement.classList.remove('dark');}}catch(e){}`,
+          }}
+        />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
@@ -16,7 +21,7 @@ export default function RootLayout({ children }) {
           rel="stylesheet"
         />
       </head>
-      <body className="bg-[#f6f5f0] text-zinc-900 font-sans antialiased h-screen flex flex-col overflow-hidden">
+      <body className="bg-[#f6f5f0] dark:bg-[#0c0d12] text-zinc-900 dark:text-zinc-100 font-sans antialiased h-screen flex flex-col overflow-hidden">
         {children}
       </body>
     </html>

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Settings, Sparkles, Sliders, Globe, Folder, ShieldCheck } from 'lucide-react';
+import { Settings, Sparkles, Sliders, Globe, Folder, ShieldCheck, FileText, Upload, X, Loader2 } from 'lucide-react';
 
 export default function SettingsView({
   geminiKey,
@@ -18,10 +18,44 @@ export default function SettingsView({
   setVocalEnhancer,
   proxy,
   setProxy,
+  cookiesFile,
+  setCookiesFile,
   onOpenFolder
 }) {
   const [showKey, setShowKey] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [uploadingCookies, setUploadingCookies] = useState(false);
+
+  const handlePickCookies = async () => {
+    try {
+      if (typeof window !== 'undefined' && window.electronAPI?.selectCookiesFile) {
+        const path = await window.electronAPI.selectCookiesFile();
+        if (path) setCookiesFile(path);
+      } else if (typeof document !== 'undefined') {
+        document.getElementById('cookies-file-input')?.click();
+      }
+    } catch (err) {
+      console.error('Cookie file selection failed:', err);
+    }
+  };
+
+  const handleCookiesUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingCookies(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch('/api/upload_cookies', { method: 'POST', body: form });
+      const data = await res.json();
+      if (data?.path) setCookiesFile(data.path);
+    } catch (err) {
+      console.error('Cookie upload failed:', err);
+    } finally {
+      setUploadingCookies(false);
+      e.target.value = '';
+    }
+  };
 
   const handleSave = () => {
     if (typeof window !== 'undefined') {
@@ -202,7 +236,69 @@ export default function SettingsView({
           </div>
         </div>
 
-        {/* 4. Network Proxy Configuration */}
+        {/* 4. YouTube Cookies (cookies.txt) */}
+        <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-5 space-y-3 shadow-sm transition-colors duration-200">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+              <FileText className="w-3.5 h-3.5 text-dash-orange" />
+              YouTube Cookies (cookies.txt)
+            </h3>
+            {cookiesFile ? (
+              <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 font-bold bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800/40">
+                Set
+              </span>
+            ) : (
+              <span className="text-[10px] font-mono text-zinc-400">
+                Using Chrome cookies
+              </span>
+            )}
+          </div>
+
+          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+            Select an exported <span className="font-mono">cookies.txt</span> to skip the macOS
+            Keychain password and YouTube bot checks. Export one with the
+            “Get cookies.txt LOCALLY” browser extension while signed in to YouTube.
+          </p>
+
+          <div className="flex items-center gap-2">
+            <div className="flex-1 min-w-0 bg-[#faf9f5] dark:bg-[#1a1c24] border border-[#e5e1d8] dark:border-[#2a2d39] rounded-xl px-3 py-2.5 font-mono text-[11px] text-zinc-700 dark:text-zinc-300 truncate">
+              {cookiesFile || 'No cookies.txt selected'}
+            </div>
+            <button
+              type="button"
+              onClick={handlePickCookies}
+              disabled={uploadingCookies}
+              className="px-3 py-2.5 rounded-xl text-xs font-bold bg-dash-orange hover:bg-orange-600 text-white flex items-center gap-1.5 shadow-sm shadow-orange-500/20 transition-all disabled:opacity-60 shrink-0"
+            >
+              {uploadingCookies ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Upload className="w-3.5 h-3.5" />
+              )}
+              {uploadingCookies ? 'Uploading...' : 'Choose file'}
+            </button>
+            {cookiesFile && (
+              <button
+                type="button"
+                onClick={() => setCookiesFile('')}
+                title="Clear cookies file"
+                className="p-2.5 rounded-xl text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 bg-[#faf9f5] dark:bg-[#1a1c24] border border-[#e5e1d8] dark:border-[#2a2d39] transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <input
+            type="file"
+            id="cookies-file-input"
+            accept=".txt,text/plain"
+            className="hidden"
+            onChange={handleCookiesUpload}
+          />
+        </div>
+
+        {/* 5. Network Proxy Configuration */}
         <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-5 space-y-2.5 shadow-sm transition-colors duration-200">
           <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
             <Globe className="w-3.5 h-3.5 text-dash-orange" />

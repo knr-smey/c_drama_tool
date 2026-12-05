@@ -27,7 +27,7 @@ import { friendlyError, stepLabel } from '@/lib/messages';
 
 export default function Home() {
   // Theme State ('light' | 'dark')
-  const [theme, setTheme] = useState('light');
+  const [theme, setTheme] = useState('dark');
 
   // Navigation State
   const [activeTab, setActiveTab] = useState('editor'); // 'editor' | 'search' | 'library' | 'settings'
@@ -43,6 +43,7 @@ export default function Home() {
   const [geminiKey, setGeminiKey] = useState('');
   const [remuxMode, setRemuxMode] = useState('duck');
   const [proxy, setProxy] = useState('');
+  const [cookiesFile, setCookiesFile] = useState('');
   const [selectedVideoMeta, setSelectedVideoMeta] = useState(null);
 
   // Two-phase flow: download -> split modal -> pick episode -> dub
@@ -80,7 +81,7 @@ export default function Home() {
   // Load saved theme on mount
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      const savedTheme = localStorage.getItem('somraiylg_theme') || 'light';
+      const savedTheme = localStorage.getItem('somraiylg_theme') || 'dark';
       setTheme(savedTheme);
       if (savedTheme === 'dark') {
         document.documentElement.classList.add('dark');
@@ -109,8 +110,17 @@ export default function Home() {
       const saved = localStorage.getItem('gemini_api_key');
       if (saved) setGeminiKey(saved);
       setVoiceEngine(localStorage.getItem('voice_engine') || 'edge');
+      const savedCookies = localStorage.getItem('ytdlp_cookies_file') || '';
+      if (savedCookies) setCookiesFile(savedCookies);
     }
   }, []);
+
+  // Persist the chosen YouTube cookies.txt path
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('ytdlp_cookies_file', cookiesFile.trim());
+    }
+  }, [cookiesFile]);
 
   // Save AI Key whenever it changes
   useEffect(() => {
@@ -208,6 +218,10 @@ export default function Home() {
           setStageBadge('Error');
           setStageHeadline(friendlyError(data.error));
           appendLog('ERROR', friendlyError(data.error));
+          // Keep the technical reason in the log so failures can be diagnosed.
+          if (data.error && friendlyError(data.error) !== data.error) {
+            appendLog('INFO', `Details: ${String(data.error).split('\n')[0].slice(0, 400)}`, null, false);
+          }
         } catch (err) {
           console.error('Error handling SSE onPrepareError:', err);
         }
@@ -273,6 +287,9 @@ export default function Home() {
           setStageBadge('Error');
           setStageHeadline(friendlyError(data.error));
           appendLog('ERROR', friendlyError(data.error), null, false);
+          if (data.error && friendlyError(data.error) !== data.error) {
+            appendLog('INFO', `Details: ${String(data.error).split('\n')[0].slice(0, 400)}`, null, false);
+          }
         } catch (err) {
           console.error('Error handling SSE onJobError:', err);
         }
@@ -375,7 +392,7 @@ export default function Home() {
       const res = await fetch('/api/prepare_source', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: target, proxy: proxy.trim() }),
+        body: JSON.stringify({ url: target, proxy: proxy.trim(), cookies_file: cookiesFile.trim() }),
       });
       const data = await res.json();
       if (data && data.error) {
@@ -412,6 +429,7 @@ export default function Home() {
       speech_rate: speechRate,
       remux_mode: remuxMode,
       proxy: proxy.trim(),
+      cookies_file: cookiesFile.trim(),
       gemini_api_key: geminiKey.trim(),
       audio_delay_ms: audioDelay,
       production_mode: 'direct',
@@ -782,6 +800,7 @@ export default function Home() {
             <VideoPreview
               url={url}
               proxy={proxy}
+              cookiesFile={cookiesFile}
               selectedVideoMeta={selectedVideoMeta}
               ingestedSourcePath={ingestedSourcePath}
               completedData={completedData}
@@ -880,6 +899,7 @@ export default function Home() {
             onDownloadMovie={handleDownloadMovie}
             onPreviewMovie={handlePreviewOnlineMovie}
             proxy={proxy}
+            cookiesFile={cookiesFile}
           />
         </div>
 
@@ -916,6 +936,8 @@ export default function Home() {
             setVocalEnhancer={setVocalEnhancer}
             proxy={proxy}
             setProxy={setProxy}
+            cookiesFile={cookiesFile}
+            setCookiesFile={setCookiesFile}
             onOpenFolder={handleOpenOutputDir}
           />
         )}
@@ -927,6 +949,7 @@ export default function Home() {
         onClose={() => setIsSearchOpen(false)}
         onSelectMovie={(movie) => handleSelectMovieForDubbing(movie)}
         proxy={proxy}
+        cookiesFile={cookiesFile}
       />
 
       {/* Theater Video Preview Modal */}

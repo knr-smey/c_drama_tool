@@ -60,6 +60,7 @@ export function buildLocalPreviewUrl(filePath) {
 export default function VideoPreview({
   url = '',
   proxy = '',
+  cookiesFile = '',
   selectedVideoMeta = null,
   ingestedSourcePath = '',
   completedData = null,
@@ -121,7 +122,7 @@ export default function VideoPreview({
       const res = await fetch('/api/resolve_preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: trimmedUrl, proxy: (proxy || '').trim() }),
+        body: JSON.stringify({ url: trimmedUrl, proxy: (proxy || '').trim(), cookies_file: (cookiesFile || '').trim() }),
       });
       const data = await res.json();
       if (data && data.stream_url) {

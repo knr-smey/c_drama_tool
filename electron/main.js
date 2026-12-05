@@ -160,6 +160,20 @@ ipcMain.handle('select-file', async () => {
   return null;
 });
 
+ipcMain.handle('select-cookies-file', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openFile'],
+    filters: [
+      { name: 'Cookies file', extensions: ['txt'] },
+      { name: 'All Files', extensions: ['*'] }
+    ]
+  });
+  if (!result.canceled && result.filePaths.length > 0) {
+    return result.filePaths[0];
+  }
+  return null;
+});
+
 ipcMain.handle('close-app', () => {
   stopPythonBackend();
   app.quit();
