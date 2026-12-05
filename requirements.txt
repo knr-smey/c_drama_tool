@@ -1,5 +1,5 @@
 # Media Downloading & Processing
-yt-dlp>=2024.0.0
+yt-dlp>=2026.11.23
 imageio-ffmpeg>=0.5.0
 
 # Speech-to-Text

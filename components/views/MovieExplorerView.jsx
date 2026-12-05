@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Search, Sparkles, Film, User, Check, Play, ExternalLink, AlertTriangle } from 'lucide-react';
+import { Search, Sparkles, Film, User, Check, Play, Download, ExternalLink, AlertTriangle } from 'lucide-react';
 
 const PAGE_SIZE = 12;
 
@@ -14,7 +14,7 @@ const TRENDING_CHIPS = [
 ];
 
 export default function MovieExplorerView({
-  onSelectMovieForDubbing,
+  onDownloadMovie,
   onPreviewMovie,
   proxy = ''
 }) {
@@ -332,11 +332,11 @@ export default function MovieExplorerView({
                 {/* Action Button */}
                 <div className="pt-2 border-t border-[#f0ece4] dark:border-[#242630]">
                   <button
-                    onClick={() => onSelectMovieForDubbing(item)}
+                    onClick={() => onDownloadMovie(item)}
                     className="w-full py-2 px-3 rounded-xl text-xs font-bold bg-dash-orange hover:bg-orange-600 text-white transition-all flex items-center justify-center gap-1.5 shadow-sm shadow-orange-500/20"
                   >
-                    <Play className="w-3 h-3 fill-white text-white" />
-                    <span>Dub Video</span>
+                    <Download className="w-3 h-3" />
+                    <span>Download Video</span>
                   </button>
                 </div>
               </div>

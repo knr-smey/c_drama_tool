@@ -419,6 +419,45 @@ def get_configured_proxies(user_proxy: str = "") -> dict:
 
 
 
+def apply_ytdlp_auth(ydl_opts: dict) -> dict:
+    """Adds browser cookies to yt-dlp options when configured in .env.
+
+    YouTube often answers "Sign in to confirm you're not a bot" for anonymous
+    requests; passing cookies from a signed-in browser avoids that.
+      YTDLP_COOKIES_FROM_BROWSER=chrome   (or firefox, edge, brave, safari, chrome:Profile 1)
+      YTDLP_COOKIES_FILE=/path/to/cookies.txt   (Netscape format)
+    """
+    cookie_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    browser = os.environ.get("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+    if cookie_file and os.path.isfile(os.path.expanduser(cookie_file)):
+        ydl_opts["cookiefile"] = os.path.expanduser(cookie_file)
+    elif browser:
+        name, _, profile = browser.partition(":")
+        ydl_opts["cookiesfrombrowser"] = (name.strip().lower(), profile.strip() or None, None, None)
+    return ydl_opts
+
+
+def friendly_download_error(err: Exception) -> str:
+    """Turns common yt-dlp failures into an actionable message."""
+    msg = str(err)
+    low = msg.lower()
+    if "confirm you" in low and "bot" in low:
+        return ("YouTube blocked this download (\"confirm you're not a bot\"). "
+                "Sign in to YouTube in Chrome, then add YTDLP_COOKIES_FROM_BROWSER=chrome "
+                "to the .env file and restart the app.")
+    if "sign in to confirm your age" in low or "age-restricted" in low:
+        return "This video is age-restricted. Set YTDLP_COOKIES_FROM_BROWSER in .env (signed-in browser) to download it."
+    if "private video" in low or "members-only" in low or "join this channel" in low:
+        return "This video is private or members-only and can't be downloaded."
+    if "not available in your country" in low or ("geo" in low and "restrict" in low):
+        return "This video is blocked in your region. Set a proxy/VPN in Settings and try again."
+    if "drm" in low:
+        return "This video is DRM-protected and can't be downloaded."
+    if "unsupported url" in low:
+        return "This website isn't supported for download. Try a direct video link or a local file."
+    return msg
+
+
 def get_media_duration(file_path: str, ffmpeg_exe: str) -> float:
     """Determines media duration using ffprobe or ffmpeg metadata parse."""
     ffprobe_exe = resolve_ffprobe_path(ffmpeg_exe)
@@ -933,10 +972,7 @@ class DubbingAPI:
             import yt_dlp
             configured_proxy = (proxy or "").strip() or os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY")
             if not configured_proxy:
-                for auto_p in get_configured_proxies():
-                    if auto_p:
-                        configured_proxy = auto_p
-                        break
+                configured_proxy = get_configured_proxies().get("https", "")
 
             ydl_opts = {
                 "format": "best[ext=mp4][vcodec^=avc1][acodec!=none]/best[ext=mp4][acodec!=none]/best[acodec!=none]/best",
@@ -948,6 +984,7 @@ class DubbingAPI:
             }
             if configured_proxy:
                 ydl_opts["proxy"] = configured_proxy
+            apply_ytdlp_auth(ydl_opts)
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(target, download=False)
@@ -978,7 +1015,7 @@ class DubbingAPI:
                     "thumbnail": info.get("thumbnail") or "",
                 }
         except Exception as e:
-            return {"error": str(e)}
+            return {"error": friendly_download_error(e)}
 
     def list_library(self) -> dict:
         """Returns list of exported videos in the output directory."""
@@ -1063,7 +1100,7 @@ class DubbingAPI:
                 log_level="INFO",
                 log_text=f"Preparing source: {url}",
             )
-            source_path, title, duration = self._stage_1_ingest(url, item_dir)
+            source_path, title, duration = self._stage_1_ingest(url, item_dir, (options.get("proxy") or "").strip())
 
             # Give the item folder a readable name derived from the title.
             safe_title = sanitize_filename(title)[:40] or "video"
@@ -1325,7 +1362,7 @@ class DubbingAPI:
             # =========================================================
             # STAGE 1: Media Ingestion (yt-dlp or local file)
             # =========================================================
-            source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir)
+            source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir, proxy)
             if self._is_aborted:
                 return
             if title_override:
@@ -1591,7 +1628,7 @@ class DubbingAPI:
     # Stage Implementation Details
     # -------------------------------------------------------------
 
-    def _stage_1_ingest(self, target_url: str, stem_dir: str):
+    def _stage_1_ingest(self, target_url: str, stem_dir: str, proxy: str = ""):
         """Downloads video using yt-dlp or copies local video file."""
         self._emit_progress(
             stage=1,
@@ -1642,14 +1679,27 @@ class DubbingAPI:
                 )
 
         ydl_opts = {
-            'format': 'bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+            # Prefer H.264/AAC (plays everywhere); otherwise take any video+audio
+            # pair and merge it into MP4 rather than failing on sites without MP4.
+            'format': (
+                'bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/b[vcodec^=avc1][ext=mp4]'
+                '/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b'
+            ),
             'outtmpl': download_template,
             'progress_hooks': [ytdl_progress_hook],
             'ffmpeg_location': self._ffmpeg_path,
             'quiet': True,
             'no_warnings': True,
-            'merge_output_format': 'mp4'
+            'noplaylist': True,
+            'merge_output_format': 'mp4',
+            'retries': 5,
+            'fragment_retries': 10,
+            'socket_timeout': 30,
         }
+        configured_proxy = get_configured_proxies(proxy).get("https", "")
+        if configured_proxy:
+            ydl_opts['proxy'] = configured_proxy
+        apply_ytdlp_auth(ydl_opts)
 
         self._emit_progress(
             stage=1,
@@ -1661,7 +1711,10 @@ class DubbingAPI:
         )
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target_url, download=True)
+            try:
+                info = ydl.extract_info(target_url, download=True)
+            except yt_dlp.utils.DownloadError as e:
+                raise RuntimeError(friendly_download_error(e)) from e
             title = info.get("title", f"Video_{int(time.time())}")
             duration = info.get("duration") or get_media_duration(download_template.replace("%(ext)s", "mp4"), self._ffmpeg_path)
             downloaded_file = ydl.prepare_filename(info)
@@ -1672,12 +1725,20 @@ class DubbingAPI:
             if os.path.isfile(candidate):
                 downloaded_file = candidate
             else:
-                # Find any media file in stem_dir
-                files = os.listdir(stem_dir)
+                # Find the finished media file, skipping partial/temp downloads
+                media_exts = (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".ts", ".avi", ".3gp")
+                files = sorted(
+                    (f for f in os.listdir(stem_dir)
+                     if f.startswith("source_media") and f.lower().endswith(media_exts)),
+                    key=lambda f: os.path.getsize(os.path.join(stem_dir, f)),
+                    reverse=True,
+                )
                 if files:
                     downloaded_file = os.path.join(stem_dir, files[0])
                 else:
                     raise FileNotFoundError("yt-dlp completed but output media file was not found.")
+
+        downloaded_file = self._ensure_playable_mp4(downloaded_file)
 
         self._emit_progress(
             stage=1,
@@ -1688,6 +1749,31 @@ class DubbingAPI:
             log_text=f"Media ingestion complete: {downloaded_file} (Duration: {duration:.1f}s)"
         )
         return downloaded_file, title, float(duration)
+
+    def _ensure_playable_mp4(self, path: str) -> str:
+        """Converts downloads in containers the preview player / library can't open
+        (.flv, .ts, .3gp, .avi, ...) into MP4. Tries a fast stream copy first."""
+        if path.lower().endswith((".mp4", ".m4v", ".mov", ".webm", ".mkv")):
+            return path
+        target = os.path.splitext(path)[0] + ".mp4"
+        attempts = [
+            ["-c", "copy", "-movflags", "+faststart"],
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"],
+        ]
+        for codec_args in attempts:
+            cmd = [self._ffmpeg_path, "-y", "-i", path, *codec_args, target]
+            try:
+                result = subprocess.run(cmd, capture_output=True, timeout=3600)
+            except Exception:
+                continue
+            if result.returncode == 0 and os.path.isfile(target) and os.path.getsize(target) > 0:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                return target
+        return path
 
     def _stage_2_extract_audio(self, video_path: str, stem_dir: str) -> str:
         """Converts video audio to 16kHz mono uncompressed PCM WAV using ffmpeg."""

@@ -192,13 +192,8 @@ export default function Home() {
           setIngestedSourcePath(data.source_path || '');
           if (data.source_path) setUrl(data.source_path);
           appendLog('SUCCESS', `Video downloaded: ${data.title || data.source_path}`);
-          const shouldAsk = Number(data.duration || 0) >= 30 * 60;
-          if (shouldAsk) {
-            setSplitModalOpen(true);
-            setStageHeadline('Video ready. Split it into episodes?');
-          } else {
-            setStageHeadline('Video ready. Press Start to dub.');
-          }
+          setSplitModalOpen(true);
+          setStageHeadline('Download complete. Split it into episodes?');
         } catch (err) {
           console.error('Error handling SSE onSourcePrepared:', err);
         }
@@ -354,8 +349,9 @@ export default function Home() {
   };
 
   // Phase 1: download the selected video so it can be reviewed / split.
-  const handlePrepare = async () => {
-    if (!url.trim()) {
+  const handlePrepare = async (sourceUrl) => {
+    const target = (sourceUrl ?? url).trim();
+    if (!target) {
       appendLog('ERROR', 'Please choose a video first.');
       return;
     }
@@ -373,13 +369,13 @@ export default function Home() {
     setActiveSegmentId(null);
     setGridView('grid');
     setPreviewTab('source');
-    appendLog('INFO', `Downloading for review: ${url.trim()}`);
+    appendLog('INFO', `Downloading for review: ${target}`);
 
     try {
       const res = await fetch('/api/prepare_source', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url.trim(), proxy: proxy.trim() }),
+        body: JSON.stringify({ url: target, proxy: proxy.trim() }),
       });
       const data = await res.json();
       if (data && data.error) {
@@ -709,7 +705,7 @@ export default function Home() {
     }
   };
 
-  // Called from MovieExplorerView / MovieSearchModal
+  // Called from MovieSearchModal
   const handleSelectMovieForDubbing = (movie) => {
     resetPreparedFlow();
     setUrl(movie.url);
@@ -722,6 +718,21 @@ export default function Home() {
     setIsSearchOpen(false);
     setActiveTab('editor'); // Switch seamlessly to Editor workspace
     appendLog('SUCCESS', `Loaded "${movie.title}" [${movie.duration}] into Editor.`);
+  };
+
+  // Called from MovieExplorerView: download right away, then prompt to split.
+  const handleDownloadMovie = (movie) => {
+    setUrl(movie.url);
+    setSelectedVideoMeta({
+      title: movie.title,
+      duration: movie.duration,
+      thumbnail: movie.thumbnail || '',
+      uploader: movie.uploader || '',
+    });
+    setIsSearchOpen(false);
+    setActiveTab('editor');
+    appendLog('INFO', `Download request for "${movie.title}" [${movie.duration}].`);
+    handlePrepare(movie.url);
   };
 
   const handlePreviewOnlineMovie = (movie) => {
@@ -866,7 +877,7 @@ export default function Home() {
         {/* Keep MovieExplorerView mounted so search results & scroll position persist across tab switches */}
         <div className={activeTab === 'search' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>
           <MovieExplorerView
-            onSelectMovieForDubbing={handleSelectMovieForDubbing}
+            onDownloadMovie={handleDownloadMovie}
             onPreviewMovie={handlePreviewOnlineMovie}
             proxy={proxy}
           />
