@@ -37,13 +37,30 @@ def _event_sink(event_name: str, data: dict):
     """Forward pipeline events to connected browsers, adding download links."""
     payload = data
     if event_name == "onJobComplete":
-        output_path = data.get("output_path")
-        if output_path and os.path.isfile(output_path):
-            if os.path.dirname(os.path.abspath(output_path)) == os.path.abspath(OUTPUT_DIR):
-                payload = dict(data)
-                payload["download_url"] = "/api/download/" + urllib.parse.quote(
-                    os.path.basename(output_path)
-                )
+        payload = dict(data)
+
+        def _download_url(path: str) -> str:
+            if not path or not os.path.isfile(path):
+                return ""
+            if os.path.dirname(os.path.abspath(path)) != os.path.abspath(OUTPUT_DIR):
+                return ""
+            return "/api/download/" + urllib.parse.quote(os.path.basename(path))
+
+        outputs = data.get("outputs")
+        if isinstance(outputs, list) and outputs:
+            enriched = []
+            for item in outputs:
+                entry = dict(item)
+                url = _download_url(entry.get("output_path", ""))
+                if url:
+                    entry["download_url"] = url
+                enriched.append(entry)
+            payload["outputs"] = enriched
+            payload["download_url"] = enriched[0].get("download_url", "")
+        else:
+            url = _download_url(data.get("output_path", ""))
+            if url:
+                payload["download_url"] = url
     _event_queue.put((event_name, payload))
 
 
@@ -92,8 +109,38 @@ def start_pipeline():
     return jsonify(api.start_pipeline(options))
 
 
+@app.post("/api/prepare_source")
+def prepare_source():
+    options = request.get_json(silent=True) or {}
+    return jsonify(api.prepare_source(options))
+
+
+@app.post("/api/split_episodes")
+def split_episodes():
+    data = request.get_json(silent=True) or {}
+    return jsonify(api.split_source_into_episodes(
+        data.get("source_path", ""),
+        data.get("title", ""),
+        data.get("item_dir", ""),
+        data.get("min_minutes", 5),
+        data.get("max_minutes", 12),
+    ))
+
+
+@app.get("/api/episode_library")
+def episode_library():
+    return jsonify(api.list_episode_library())
+
+
 @app.post("/api/cancel_pipeline")
 def cancel_pipeline():
+    # Log who asked, to tell a real Cancel click from anything unexpected
+    print(
+        f"[Cancel] /api/cancel_pipeline called from {request.remote_addr} "
+        f"referer={request.headers.get('Referer', '-')} "
+        f"agent={request.headers.get('User-Agent', '-')[:80]}",
+        flush=True,
+    )
     return jsonify(api.cancel_pipeline())
 
 

@@ -8,7 +8,8 @@ import {
   FolderArchive,
   Settings,
   Folder,
-  Power
+  Power,
+  Layers
 } from 'lucide-react';
 
 export default function Sidebar({
@@ -21,6 +22,7 @@ export default function Sidebar({
   const NAV_ITEMS = [
     { id: 'editor', label: 'Studio Editor', icon: LayoutGrid },
     { id: 'search', label: 'Search Dramas', icon: Search },
+    { id: 'episodes', label: 'Episodes', icon: Layers },
     { id: 'library', label: 'Media Library', icon: FolderArchive },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];

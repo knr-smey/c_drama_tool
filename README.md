@@ -134,6 +134,7 @@ SOMRAIY LG automatically detects `ffmpeg`/`ffprobe` from:
     - Faster-Whisper model selector (`base` for speed, `small` for balance, `medium` for precision).
     - Narration speed adjustments (`0.9x`, `1.0x`, `1.1x`, `1.2x`).
     - Remux Strategy: Full Voiceover Replacement vs Studio Background Ducking.
+    - Episode Splitting: for 30 min+ videos, auto-split into balanced 5–12 min episodes and dub each one.
     - Primary action button ("Start Dubbing Pipeline") with dynamic loading spinner.
     - Clean "Cancel Operation" button to abort running tasks.
   - **Right Panel (Live Monitor & Diagnostic Terminal)**:

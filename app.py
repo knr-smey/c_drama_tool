@@ -19,6 +19,7 @@ import os
 import sys
 import re
 import json
+import math
 import time
 import shutil
 import wave
@@ -102,11 +103,14 @@ ensure_pyav_compatibility()
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(APP_ROOT, "output")
 STEMS_DIR = os.path.join(OUTPUT_DIR, "stems")
+# Downloaded source videos + split episodes (two-phase prepare/dub flow)
+LIBRARY_DIR = os.path.join(OUTPUT_DIR, "library")
 # Static Next.js build produced by `npm run build` (output: export)
 UI_DIR = os.path.join(APP_ROOT, "out")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(STEMS_DIR, exist_ok=True)
+os.makedirs(LIBRARY_DIR, exist_ok=True)
 
 
 def _ffmpeg_binary_name() -> str:
@@ -446,6 +450,11 @@ def get_media_duration(file_path: str, ffmpeg_exe: str) -> float:
     return 60.0  # Safe default
 
 
+# Gemini text models for translation/recap, tried in order. Flash-Lite first: its
+# free tier allows far more requests per day than Flash. "-latest" aliases follow
+# Google's newest model, so the list keeps working when versions are retired.
+GEMINI_TEXT_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-flash-latest")
+
 # Natural AI voice (Google Gemini). Each model has its own daily request limit,
 # so the second one takes over when the first runs out.
 GEMINI_TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
@@ -485,6 +494,7 @@ class DubbingAPI:
         self._tls = threading.local()
         self._current_cancel_event = None
         self._pipeline_thread = None
+        self._prepare_thread = None
         self._active_proc = None
         self._active_job_id = 0
         self._job_state = {
@@ -570,6 +580,12 @@ class DubbingAPI:
         thread_seq = getattr(self._tls, "job_seq", 0)
         if thread_seq and thread_seq != self._active_job_id:
             return
+        # When dubbing multiple episodes, each episode reports 0-100% for its own
+        # run. Scale that into one overall 0-100% bar across all episodes.
+        episode_index = getattr(self._tls, "episode_index", None)
+        episode_count = getattr(self._tls, "episode_count", 0) or 0
+        if episode_index is not None and episode_count > 1:
+            progress = ((episode_index + (progress / 100.0)) / episode_count) * 100.0
         rounded = round(progress, 1)
         self._job_state.update({
             "stage": stage,
@@ -610,7 +626,14 @@ class DubbingAPI:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self._active_proc = proc
         try:
-            while proc.poll() is None:
+            # communicate() keeps draining stdout/stderr while waiting; polling
+            # without reading lets ffmpeg's log fill the pipe and freeze forever.
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.3)
+                    return proc.returncode, stdout, stderr
+                except subprocess.TimeoutExpired:
+                    pass
                 if self._is_aborted:
                     try:
                         proc.terminate()
@@ -621,9 +644,6 @@ class DubbingAPI:
                         except Exception:
                             pass
                     raise InterruptedError("Cancelled by user")
-                time.sleep(0.2)
-            stdout, stderr = proc.communicate()
-            return proc.returncode, stdout, stderr
         finally:
             if self._active_proc is proc:
                 self._active_proc = None
@@ -635,6 +655,7 @@ class DubbingAPI:
     def get_status(self) -> dict:
         """Returns current backend pipeline status for UI state sync."""
         alive = bool(self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted)
+        alive = alive or bool(self._prepare_thread and self._prepare_thread.is_alive())
         state = dict(self._job_state)
         state["is_running"] = alive
         state["segments"] = list(state["segments"])
@@ -646,6 +667,8 @@ class DubbingAPI:
         """
         if self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted:
             return {"error": "A dubbing job is already in progress.", "already_running": True}
+        if self._prepare_thread and self._prepare_thread.is_alive():
+            return {"error": "A download is still in progress. Please wait.", "already_running": True}
 
         self._is_aborted = False
         self._active_job_id += 1
@@ -978,6 +1001,235 @@ class DubbingAPI:
                         pass
         return {"items": items, "count": len(items), "output_dir": OUTPUT_DIR}
 
+    # -------------------------------------------------------------
+    # Two-phase flow: prepare (download) -> split episodes -> dub
+    # -------------------------------------------------------------
+
+    def _write_manifest(self, item_dir: str, manifest: dict):
+        try:
+            os.makedirs(item_dir, exist_ok=True)
+            with open(os.path.join(item_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[Library] manifest write failed: {e}", file=sys.stderr)
+
+    def prepare_source(self, options: dict) -> dict:
+        """Starts downloading the selected video into the episode library."""
+        url = (options.get("url") or "").strip()
+        if not url:
+            return {"error": "Please choose a video first."}
+        if self._prepare_thread and self._prepare_thread.is_alive():
+            return {"error": "A download is already in progress.", "already_running": True}
+        if self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted:
+            return {"error": "A dubbing job is already in progress.", "already_running": True}
+
+        self._is_aborted = False
+        self._active_job_id += 1
+        job_seq = self._active_job_id
+        cancel_event = threading.Event()
+        self._current_cancel_event = cancel_event
+        self._job_state.update({
+            "is_running": True,
+            "stage": 1,
+            "stage_name": "Media Ingestion",
+            "progress": 0,
+            "message": "Downloading video...",
+            "url": url,
+            "source_path": "",
+            "segments": [],
+        })
+        self._prepare_thread = threading.Thread(
+            target=self._prepare_worker,
+            args=(options, job_seq, cancel_event),
+            daemon=True,
+        )
+        self._prepare_thread.start()
+        return {"status": "started"}
+
+    def _prepare_worker(self, options: dict, job_seq: int, cancel_event: threading.Event):
+        self._tls.job_seq = job_seq
+        self._tls.cancel_event = cancel_event
+        url = (options.get("url") or "").strip()
+        try:
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            item_dir = os.path.join(LIBRARY_DIR, f"item_{stamp}")
+            os.makedirs(item_dir, exist_ok=True)
+
+            self._emit_progress(
+                stage=1,
+                stage_name="Media Ingestion",
+                progress=2.0,
+                message="Downloading video...",
+                log_level="INFO",
+                log_text=f"Preparing source: {url}",
+            )
+            source_path, title, duration = self._stage_1_ingest(url, item_dir)
+
+            # Give the item folder a readable name derived from the title.
+            safe_title = sanitize_filename(title)[:40] or "video"
+            final_dir = os.path.join(LIBRARY_DIR, f"{stamp}_{safe_title}")
+            try:
+                if os.path.abspath(final_dir) != os.path.abspath(item_dir):
+                    os.rename(item_dir, final_dir)
+                    if os.path.abspath(source_path).startswith(os.path.abspath(item_dir)):
+                        source_path = os.path.abspath(source_path).replace(
+                            os.path.abspath(item_dir), os.path.abspath(final_dir)
+                        )
+                    item_dir = final_dir
+            except Exception:
+                pass
+
+            manifest = {
+                "id": os.path.basename(item_dir),
+                "title": title,
+                "source_path": os.path.abspath(source_path),
+                "duration": duration,
+                "created_at": time.strftime("%Y-%m-%d %H:%M"),
+                "episodes": [],
+            }
+            self._write_manifest(item_dir, manifest)
+
+            self._job_state.update({
+                "source_path": os.path.abspath(source_path),
+                "is_running": False,
+                "progress": 100,
+                "message": "Video downloaded.",
+            })
+            self._emit_progress(
+                stage=1,
+                stage_name="Media Ingestion",
+                progress=100.0,
+                message="Video downloaded.",
+                log_level="SUCCESS",
+                log_text=f"Source ready: {source_path}",
+            )
+            self._broadcast("onSourcePrepared", {
+                "item_dir": item_dir,
+                "id": os.path.basename(item_dir),
+                "source_path": os.path.abspath(source_path),
+                "title": title,
+                "duration": duration,
+            })
+        except InterruptedError:
+            self._broadcast("onJobCancelled", {"message": "Download cancelled by user."})
+        except Exception as e:
+            traceback.print_exc()
+            self._broadcast("onPrepareError", {"error": str(e)})
+        finally:
+            self._job_state["is_running"] = False
+
+    def split_source_into_episodes(self, source_path: str, title: str = "", item_dir: str = "",
+                                   min_minutes: float = 5, max_minutes: float = 12) -> dict:
+        """Splits a prepared source into balanced episodes and saves a manifest."""
+        source_path = (source_path or "").strip()
+        if not source_path or not os.path.isfile(source_path):
+            return {"error": "Source video not found. Please download it again."}
+        self._is_aborted = False
+
+        duration = get_media_duration(source_path, self._ffmpeg_path)
+        if not duration:
+            return {"error": "Could not read the video duration."}
+
+        min_s = max(1.0, float(min_minutes)) * 60.0
+        max_s = max(min_s + 1.0, float(max_minutes)) * 60.0
+        cuts = self._plan_episode_cuts(duration, min_s, max_s)
+        if len(cuts) < 2:
+            return {"error": "This video is too short to split into multiple 5-12 min episodes."}
+
+        if not item_dir or not os.path.isdir(item_dir):
+            parent = os.path.dirname(os.path.abspath(source_path))
+            if os.path.isfile(os.path.join(parent, "manifest.json")):
+                item_dir = parent
+            else:
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                name = sanitize_filename(title or Path(source_path).stem)[:40] or "video"
+                item_dir = os.path.join(LIBRARY_DIR, f"{stamp}_{name}")
+                os.makedirs(item_dir, exist_ok=True)
+
+        manifest = {}
+        try:
+            manifest_path = os.path.join(item_dir, "manifest.json")
+            if os.path.isfile(manifest_path):
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+        except Exception:
+            manifest = {}
+
+        title = title or manifest.get("title") or Path(source_path).stem
+        episodes_dir = os.path.join(item_dir, "episodes")
+        os.makedirs(episodes_dir, exist_ok=True)
+
+        self._emit_progress(
+            stage=1,
+            stage_name="Media Ingestion",
+            progress=5.0,
+            message=f"Splitting into {len(cuts)} episodes...",
+            log_level="INFO",
+            log_text=f"Splitting '{title}' into {len(cuts)} episodes.",
+        )
+        episode_paths = self._split_video_into_episodes(source_path, episodes_dir, cuts)
+
+        episodes = []
+        for idx, ep_path in enumerate(episode_paths, start=1):
+            ep_dur = get_media_duration(ep_path, self._ffmpeg_path) or (cuts[idx - 1][1] - cuts[idx - 1][0])
+            size_mb = os.path.getsize(ep_path) / (1024 * 1024)
+            mins, secs = divmod(int(ep_dur), 60)
+            episodes.append({
+                "index": idx,
+                "title": f"Episode {idx:02d}",
+                "path": os.path.abspath(ep_path),
+                "duration": ep_dur,
+                "duration_str": f"{mins:02d}:{secs:02d}",
+                "size_mb": round(size_mb, 2),
+            })
+
+        manifest.update({
+            "id": manifest.get("id") or os.path.basename(item_dir),
+            "title": title,
+            "source_path": os.path.abspath(source_path),
+            "duration": duration,
+            "episodes": episodes,
+            "updated_at": time.strftime("%Y-%m-%d %H:%M"),
+        })
+        self._write_manifest(item_dir, manifest)
+
+        self._emit_progress(
+            stage=1,
+            stage_name="Media Ingestion",
+            progress=100.0,
+            message=f"{len(episodes)} episodes ready.",
+            log_level="SUCCESS",
+            log_text=f"Split complete: {len(episodes)} episodes in {episodes_dir}",
+        )
+        return {
+            "item_dir": item_dir,
+            "id": manifest["id"],
+            "title": title,
+            "source_path": os.path.abspath(source_path),
+            "duration": duration,
+            "episodes": episodes,
+        }
+
+    def list_episode_library(self) -> dict:
+        """Returns all split movies and their episodes."""
+        movies = []
+        if os.path.isdir(LIBRARY_DIR):
+            for entry in sorted(os.listdir(LIBRARY_DIR), reverse=True):
+                item_dir = os.path.join(LIBRARY_DIR, entry)
+                manifest_path = os.path.join(item_dir, "manifest.json")
+                if not os.path.isfile(manifest_path):
+                    continue
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception:
+                    continue
+                if not data.get("episodes"):
+                    continue
+                data["item_dir"] = item_dir
+                movies.append(data)
+        return {"movies": movies, "count": len(movies)}
+
     def close_app(self) -> dict:
         """Force quits the backend process immediately."""
         def _force_exit():
@@ -1051,6 +1303,7 @@ class DubbingAPI:
         production_mode = options.get("production_mode", "direct")
         vocal_enhancer = options.get("vocal_enhancer", "studio_human")
         natural_voice = options.get("voice_engine") == "gemini"
+        title_override = (options.get("title") or "").strip()
         if production_mode == "recap":
             remux_mode = "duck"
 
@@ -1075,6 +1328,8 @@ class DubbingAPI:
             source_video_path, video_title, video_duration = self._stage_1_ingest(url, job_stem_dir)
             if self._is_aborted:
                 return
+            if title_override:
+                video_title = title_override
 
             self._job_state["source_path"] = os.path.abspath(source_video_path)
             self._broadcast("onSourceReady", {
@@ -1084,64 +1339,129 @@ class DubbingAPI:
             })
 
             # =========================================================
-            # STAGE 2: Audio Extraction (16kHz Mono PCM WAV)
+            # OPTIONAL: Split long videos into balanced 5-12 min episodes
             # =========================================================
-            extracted_wav_path = self._stage_2_extract_audio(source_video_path, job_stem_dir)
-            if self._is_aborted:
-                return
+            split_episodes = bool(options.get("split_episodes"))
+            threshold_s = float(options.get("episode_threshold_minutes", 30)) * 60.0
+            min_ep_s = float(options.get("episode_min_minutes", 5)) * 60.0
+            max_ep_s = float(options.get("episode_max_minutes", 12)) * 60.0
 
-            # =========================================================
-            # STAGE 3: Speech-to-Text (faster-whisper)
-            # =========================================================
-            segments, source_language = self._stage_3_transcribe(extracted_wav_path, whisper_model_name, video_duration)
-            if self._is_aborted:
-                return
+            episode_jobs = []  # list of (video_path, title, duration, stem_dir)
+            use_episodes = False
+            if split_episodes and video_duration >= threshold_s:
+                cuts = self._plan_episode_cuts(video_duration, min_ep_s, max_ep_s)
+                if len(cuts) >= 2:
+                    self._emit_progress(
+                        stage=1,
+                        stage_name="Media Ingestion",
+                        progress=9.0,
+                        message=f"Splitting into {len(cuts)} episodes (~{video_duration / len(cuts) / 60:.1f} min each)...",
+                        log_level="INFO",
+                        log_text=f"Video is {video_duration / 60:.1f} min; splitting into {len(cuts)} episodes."
+                    )
+                    episode_paths = self._split_video_into_episodes(source_video_path, job_stem_dir, cuts)
+                    for ep_idx, ep_path in enumerate(episode_paths):
+                        ep_duration = get_media_duration(ep_path, self._ffmpeg_path) or (
+                            cuts[ep_idx][1] - cuts[ep_idx][0]
+                        )
+                        ep_title = f"Episode {ep_idx + 1:02d} - {video_title}"
+                        ep_stem_dir = os.path.join(job_stem_dir, f"ep{ep_idx + 1:02d}")
+                        os.makedirs(ep_stem_dir, exist_ok=True)
+                        episode_jobs.append((ep_path, ep_title, ep_duration, ep_stem_dir))
+                    use_episodes = True
+                    self._tls.episode_count = len(episode_jobs)
+                else:
+                    self._emit_progress(
+                        stage=1,
+                        stage_name="Media Ingestion",
+                        progress=9.0,
+                        message="Video is too short to split into episodes; dubbing as one file.",
+                        log_level="WARN",
+                        log_text="Episode split skipped: not enough length for multiple 5-12 min episodes."
+                    )
+            if not use_episodes:
+                episode_jobs = [(source_video_path, video_title, video_duration, job_stem_dir)]
 
-            # =========================================================
-            # STAGE 4: Script Generation (Drama Recap Storyteller or Direct Dubbing)
-            # =========================================================
-            if production_mode == "recap":
-                translated_segments = self._stage_4_recap_storyteller(
-                    segments, source_language, proxy, gemini_api_key, video_duration
+            outputs = []
+            for ep_idx, (ep_path, ep_title, ep_duration, ep_stem_dir) in enumerate(episode_jobs):
+                if self._is_aborted:
+                    return
+                if use_episodes:
+                    self._tls.episode_index = ep_idx
+                    self._emit_progress(
+                        stage=1,
+                        stage_name="Media Ingestion",
+                        progress=0.0,
+                        message=f"Episode {ep_idx + 1}/{len(episode_jobs)}: starting...",
+                        log_level="INFO",
+                        log_text=(
+                            f"--- Episode {ep_idx + 1}/{len(episode_jobs)} "
+                            f"({format_timestamp(ep_duration)}) ---"
+                        )
+                    )
+
+                result = self._process_video_stages(
+                    ep_path, ep_title, ep_duration, ep_stem_dir,
+                    voice, whisper_model_name, speech_rate, remux_mode, proxy,
+                    gemini_api_key, audio_delay_ms, production_mode, vocal_enhancer, natural_voice
                 )
-            else:
-                translated_segments = self._stage_4_translate(
-                    segments, source_language, proxy, gemini_api_key
-                )
-            if self._is_aborted:
-                return
+                if self._is_aborted or result is None:
+                    return
 
-            # =========================================================
-            # STAGE 5: Voiceover Synthesis (edge-tts) & Audio Alignment
-            # =========================================================
-            aligned_voiceover_wav = self._stage_5_synthesize_voiceover(
-                translated_segments, voice, speech_rate, video_duration, job_stem_dir, proxy, audio_delay_ms, vocal_enhancer,
-                gemini_api_key if natural_voice else ""
-            )
-            if self._is_aborted:
-                return
+                final_output_path, final_size_mb = result
+                mins, secs = divmod(int(ep_duration), 60)
+                outputs.append({
+                    "output_path": os.path.abspath(final_output_path),
+                    "filename": os.path.basename(final_output_path),
+                    "file_size": f"{final_size_mb:.2f} MB",
+                    "duration": f"{mins:02d}:{secs:02d}",
+                    "title": ep_title,
+                })
 
-            # =========================================================
-            # STAGE 6: Audio-Video Remux (ffmpeg)
-            # =========================================================
-            final_output_path, final_size_mb = self._stage_6_remux(
-                source_video_path, aligned_voiceover_wav, video_title, voice, remux_mode
-            )
+            self._tls.episode_index = None
+            self._tls.episode_count = 0
 
             # Job Finished Successfully!
-            mins, secs = divmod(int(video_duration), 60)
-            duration_str = f"{mins:02d}:{secs:02d}"
+            if len(outputs) == 1:
+                out = outputs[0]
+                self._broadcast("onJobComplete", {
+                    "success": True,
+                    "output_path": out["output_path"],
+                    "filename": out["filename"],
+                    "file_size": out["file_size"],
+                    "duration": out["duration"],
+                    "note": self._voice_note
+                })
+            else:
+                self._broadcast("onJobComplete", {
+                    "success": True,
+                    "output_path": outputs[0]["output_path"],
+                    "filename": outputs[0]["filename"],
+                    "file_size": outputs[0]["file_size"],
+                    "duration": outputs[0]["duration"],
+                    "outputs": outputs,
+                    "episode_count": len(outputs),
+                    "note": self._voice_note
+                })
 
-            self._broadcast("onJobComplete", {
-                "success": True,
-                "output_path": os.path.abspath(final_output_path),
-                "filename": os.path.basename(final_output_path),
-                "file_size": f"{final_size_mb:.2f} MB",
-                "duration": duration_str,
-                "note": self._voice_note
-            })
-
-        except InterruptedError:
+        except InterruptedError as e:
+            user_cancelled = bool(cancel_event and cancel_event.is_set()) or self._global_aborted
+            if not user_cancelled:
+                # A system-level interruption (EINTR), not the Cancel button:
+                # report it as an error with the real cause instead of "cancelled".
+                traceback.print_exc()
+                err_msg = f"Interrupted by the system (not by the Cancel button): {e!r}"
+                self._broadcast("onJobError", {"error": err_msg, "stage": 1})
+                self._emit_progress(
+                    stage=1,
+                    stage_name="Error",
+                    progress=0,
+                    message=f"Pipeline error: {err_msg}",
+                    log_level="ERROR",
+                    log_text=f"{err_msg}\n{traceback.format_exc()}"
+                )
+                return
+            print("[Cancel] Pipeline stopped because cancel was requested.", file=sys.stderr)
             self._emit_progress(
                 stage=1,
                 stage_name="Cancelled",
@@ -1169,6 +1489,103 @@ class DubbingAPI:
         finally:
             if not job_seq or job_seq == self._active_job_id:
                 self._job_state["is_running"] = False
+
+    # -------------------------------------------------------------
+    # Episode splitting helpers
+    # -------------------------------------------------------------
+
+    def _plan_episode_cuts(self, total_duration: float, min_ep_s: float, max_ep_s: float):
+        """Returns balanced (start, end) cuts so each episode is within min/max length."""
+        if total_duration < min_ep_s * 2 or max_ep_s <= min_ep_s:
+            return []
+        n_min = int(math.ceil(total_duration / max_ep_s))
+        n_max = int(math.floor(total_duration / min_ep_s))
+        if n_max < 2 or n_min > n_max:
+            return []
+        target = (min_ep_s + max_ep_s) / 2.0
+        n = int(round(total_duration / target))
+        n = max(n_min, min(n, n_max))
+        return [
+            (round(i * total_duration / n, 3), round((i + 1) * total_duration / n, 3))
+            for i in range(n)
+        ]
+
+    def _split_video_into_episodes(self, source_path: str, stem_dir: str, cuts: list) -> list:
+        """Splits the source into episode files, fast stream-copy with re-encode fallback."""
+        episode_paths = []
+        for idx, (start, end) in enumerate(cuts, start=1):
+            out_path = os.path.join(stem_dir, f"episode_{idx:02d}.mp4")
+            length = max(1.0, end - start)
+            base_args = [
+                self._ffmpeg_path, "-y",
+                "-ss", f"{start:.3f}",
+                "-i", source_path,
+                "-t", f"{length:.3f}",
+                "-map", "0:v:0", "-map", "0:a:0?",
+            ]
+            copy_cmd = [*base_args, "-c", "copy", "-avoid_negative_ts", "make_zero",
+                        "-movflags", "+faststart", out_path]
+            rc, _out, stderr = self._run_abortable_subprocess(copy_cmd)
+            if rc != 0 or not os.path.isfile(out_path):
+                self._emit_progress(
+                    stage=1,
+                    stage_name="Media Ingestion",
+                    progress=10.0,
+                    message=f"Preparing episode {idx}...",
+                    log_level="INFO",
+                    log_text=f"Episode {idx}: stream copy failed, re-encoding for compatibility."
+                )
+                reencode_cmd = [
+                    *base_args,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart", out_path,
+                ]
+                rc, _out, stderr = self._run_abortable_subprocess(reencode_cmd)
+            if rc != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"Episode split failed for episode {idx}:\n{stderr}")
+            episode_paths.append(out_path)
+        return episode_paths
+
+    def _process_video_stages(self, source_video_path: str, video_title: str, video_duration: float,
+                              stem_dir: str, voice: str, whisper_model_name: str, speech_rate: str,
+                              remux_mode: str, proxy: str, gemini_api_key: str, audio_delay_ms: float,
+                              production_mode: str, vocal_enhancer: str, natural_voice: bool):
+        """Runs Stages 2-6 for one video/episode. Returns (output_path, size_mb) or None."""
+        # STAGE 2: Audio Extraction (16kHz Mono PCM WAV)
+        extracted_wav_path = self._stage_2_extract_audio(source_video_path, stem_dir)
+        if self._is_aborted:
+            return None
+
+        # STAGE 3: Speech-to-Text (faster-whisper)
+        segments, source_language = self._stage_3_transcribe(extracted_wav_path, whisper_model_name, video_duration)
+        if self._is_aborted:
+            return None
+
+        # STAGE 4: Script Generation (Drama Recap Storyteller or Direct Dubbing)
+        if production_mode == "recap":
+            translated_segments = self._stage_4_recap_storyteller(
+                segments, source_language, proxy, gemini_api_key, video_duration
+            )
+        else:
+            translated_segments = self._stage_4_translate(
+                segments, source_language, proxy, gemini_api_key
+            )
+        if self._is_aborted:
+            return None
+
+        # STAGE 5: Voiceover Synthesis (edge-tts) & Audio Alignment
+        aligned_voiceover_wav = self._stage_5_synthesize_voiceover(
+            translated_segments, voice, speech_rate, video_duration, stem_dir, proxy,
+            audio_delay_ms, vocal_enhancer, gemini_api_key if natural_voice else ""
+        )
+        if self._is_aborted:
+            return None
+
+        # STAGE 6: Audio-Video Remux (ffmpeg)
+        return self._stage_6_remux(
+            source_video_path, aligned_voiceover_wav, video_title, voice, remux_mode
+        )
 
     # -------------------------------------------------------------
     # Stage Implementation Details
@@ -1523,7 +1940,7 @@ class DubbingAPI:
                 "contents": [{"parts": [{"text": system_prompt}]}],
                 "generationConfig": {"temperature": 0.35, "maxOutputTokens": 4096}
             }
-            for model_id in ("gemini-2.0-flash", "gemini-1.5-flash"):
+            for model_id in GEMINI_TEXT_MODELS:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={key}"
                 try:
                     resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, proxies=req_proxies, timeout=35)
@@ -1776,7 +2193,7 @@ class DubbingAPI:
                         "generationConfig": {"temperature": 0.25, "maxOutputTokens": 4096}
                     }
 
-                    for model_id in ("gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"):
+                    for model_id in GEMINI_TEXT_MODELS:
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={key}"
                         try:
                             resp = requests.post(url, headers={"Content-Type": "application/json"}, json=payload, proxies=req_proxies, timeout=25)

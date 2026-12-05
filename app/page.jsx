@@ -13,10 +13,13 @@ import SuccessBanner from '@/components/SuccessBanner';
 import MovieSearchModal from '@/components/MovieSearchModal';
 import VideoPreview, { buildLocalPreviewUrl, extractYouTubeId } from '@/components/VideoPreview';
 import VideoTheaterModal from '@/components/VideoTheaterModal';
+import EpisodeSplitModal from '@/components/EpisodeSplitModal';
+import EpisodePicker from '@/components/EpisodePicker';
 
 // Views
 import MovieExplorerView from '@/components/views/MovieExplorerView';
 import MediaLibraryView from '@/components/views/MediaLibraryView';
+import EpisodesView from '@/components/views/EpisodesView';
 import SettingsView from '@/components/views/SettingsView';
 
 import { upsertSegment } from '@/lib/subtitles';
@@ -41,6 +44,15 @@ export default function Home() {
   const [remuxMode, setRemuxMode] = useState('duck');
   const [proxy, setProxy] = useState('');
   const [selectedVideoMeta, setSelectedVideoMeta] = useState(null);
+
+  // Two-phase flow: download -> split modal -> pick episode -> dub
+  const [preparedSource, setPreparedSource] = useState(null);
+  const [episodes, setEpisodes] = useState([]);
+  const [selectedEpisodeIndex, setSelectedEpisodeIndex] = useState(-1);
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [isPreparing, setIsPreparing] = useState(false);
+  const [isSplitting, setIsSplitting] = useState(false);
+  const [libraryRefreshKey, setLibraryRefreshKey] = useState(0);
 
   // Runtime Pipeline State
   const [isRunning, setIsRunning] = useState(false);
@@ -165,13 +177,68 @@ export default function Home() {
         }
       });
 
+      eventSource.addEventListener('onSourcePrepared', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          setIsPreparing(false);
+          setIsRunning(false);
+          setSystemStatus('Ready');
+          setProgressPct(0);
+          setCurrentStage(1);
+          setStageBadge('Ready');
+          setPreparedSource(data);
+          setEpisodes([]);
+          setSelectedEpisodeIndex(-1);
+          setIngestedSourcePath(data.source_path || '');
+          if (data.source_path) setUrl(data.source_path);
+          appendLog('SUCCESS', `Video downloaded: ${data.title || data.source_path}`);
+          const shouldAsk = Number(data.duration || 0) >= 30 * 60;
+          if (shouldAsk) {
+            setSplitModalOpen(true);
+            setStageHeadline('Video ready. Split it into episodes?');
+          } else {
+            setStageHeadline('Video ready. Press Start to dub.');
+          }
+        } catch (err) {
+          console.error('Error handling SSE onSourcePrepared:', err);
+        }
+      });
+
+      eventSource.addEventListener('onPrepareError', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          setIsPreparing(false);
+          setIsRunning(false);
+          setSystemStatus('Ready');
+          setStageBadge('Error');
+          setStageHeadline(friendlyError(data.error));
+          appendLog('ERROR', friendlyError(data.error));
+        } catch (err) {
+          console.error('Error handling SSE onPrepareError:', err);
+        }
+      });
+
       eventSource.addEventListener('onJobComplete', (e) => {
         try {
           const data = JSON.parse(e.data);
+          const episodeList = Array.isArray(data.outputs)
+            ? data.outputs.map((o) => ({
+                outputPath: o.output_path || '',
+                downloadUrl: o.download_url || '',
+                fileSize: o.file_size || 'N/A',
+                duration: o.duration || 'N/A',
+                title: o.title || o.filename || 'Episode',
+              }))
+            : [];
+
           setProgressPct(100);
           setCurrentStage(6);
           setStageBadge('Done');
-          setStageHeadline(`Your Khmer video is ready! ${data.note || ''}`);
+          setStageHeadline(
+            episodeList.length > 1
+              ? `Your ${episodeList.length} Khmer episodes are ready! ${data.note || ''}`
+              : `Your Khmer video is ready! ${data.note || ''}`
+          );
           setIsRunning(false);
           setSystemStatus('Ready');
 
@@ -181,10 +248,15 @@ export default function Home() {
             fileSize: data.file_size || 'N/A',
             duration: data.duration || 'N/A',
             time: new Date().toLocaleTimeString(),
+            outputs: episodeList,
           };
           setCompletedData(completed);
           setPreviewTab('dubbed');
-          appendLog('SUCCESS', `Dubbing complete! File saved at: ${completed.outputPath}`);
+          if (episodeList.length > 1) {
+            appendLog('SUCCESS', `Dubbing complete! ${episodeList.length} episodes saved to the output folder.`);
+          } else {
+            appendLog('SUCCESS', `Dubbing complete! File saved at: ${completed.outputPath}`);
+          }
 
           // Fill in any lines missed while the event stream was disconnected
           fetch('/api/status')
@@ -272,19 +344,72 @@ export default function Home() {
   }, [videoEl]);
 
   // Pipeline Actions
-  const handleStartPipeline = async () => {
+  const resetPreparedFlow = () => {
+    setPreparedSource(null);
+    setEpisodes([]);
+    setSelectedEpisodeIndex(-1);
+    setSplitModalOpen(false);
+    setIsPreparing(false);
+    setIsSplitting(false);
+  };
+
+  // Phase 1: download the selected video so it can be reviewed / split.
+  const handlePrepare = async () => {
     if (!url.trim()) {
       appendLog('ERROR', 'Please choose a video first.');
       return;
     }
 
+    resetPreparedFlow();
+    setIsPreparing(true);
+    setIsRunning(true);
+    setSystemStatus('Processing');
+    setProgressPct(0);
+    setCurrentStage(1);
+    setStageBadge('Downloading');
+    setStageHeadline('Downloading video...');
+    setCompletedData(null);
+    setSegments([]);
+    setActiveSegmentId(null);
+    setGridView('grid');
+    setPreviewTab('source');
+    appendLog('INFO', `Downloading for review: ${url.trim()}`);
+
+    try {
+      const res = await fetch('/api/prepare_source', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim(), proxy: proxy.trim() }),
+      });
+      const data = await res.json();
+      if (data && data.error) {
+        appendLog('ERROR', data.error);
+        setIsPreparing(false);
+        setIsRunning(false);
+        setSystemStatus('Ready');
+      }
+    } catch (err) {
+      appendLog('ERROR', `Download failed: ${err.message || err}`);
+      setIsPreparing(false);
+      setIsRunning(false);
+      setSystemStatus('Ready');
+    }
+  };
+
+  // Phase 2: dub a specific local source (full movie or one episode).
+  const startDub = async (sourcePath, title = '') => {
+    if (!sourcePath) {
+      appendLog('ERROR', 'Please choose a video first.');
+      return;
+    }
     if (voiceEngine === 'gemini' && !hasGoogleKey) {
       appendLog('ERROR', 'The natural voice needs a Google Gemini key. Add the key, or change Voice Type to Standard.');
       return;
     }
 
     const payload = {
-      url: url.trim(),
+      url: sourcePath,
+      title,
       voice_engine: voiceEngine,
       voice,
       whisper_model: whisperModel,
@@ -295,8 +420,11 @@ export default function Home() {
       audio_delay_ms: audioDelay,
       production_mode: 'direct',
       vocal_enhancer: vocalEnhancer,
+      split_episodes: false,
     };
 
+    setSplitModalOpen(false);
+    setIsSplitting(false);
     setIsRunning(true);
     setSystemStatus('Processing');
     setProgressPct(0);
@@ -310,11 +438,8 @@ export default function Home() {
     setIngestedSourcePath('');
     setPreviewTab('source');
 
-    appendLog('INFO', `Starting pipeline for: ${payload.url}`);
-    appendLog(
-      'INFO',
-      `Voice: ${voice} [${vocalEnhancer}] | Model: ${whisperModel}`
-    );
+    appendLog('INFO', `Starting dubbing for: ${title || payload.url}`);
+    appendLog('INFO', `Voice: ${voice} [${vocalEnhancer}] | Model: ${whisperModel}`);
 
     try {
       const res = await fetch('/api/start_pipeline', {
@@ -340,6 +465,112 @@ export default function Home() {
     }
   };
 
+  const handleSplitEpisodes = async () => {
+    if (!preparedSource?.source_path) {
+      appendLog('ERROR', 'Download the video first before splitting.');
+      return;
+    }
+    setIsSplitting(true);
+    setIsRunning(true);
+    setSystemStatus('Processing');
+    setStageBadge('Splitting');
+    setStageHeadline('Splitting into episodes...');
+    setProgressPct(0);
+    appendLog('INFO', 'Splitting video into 5–12 minute episodes...');
+
+    try {
+      const res = await fetch('/api/split_episodes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_path: preparedSource.source_path,
+          title: preparedSource.title || '',
+          item_dir: preparedSource.item_dir || '',
+          min_minutes: 5,
+          max_minutes: 12,
+        }),
+      });
+      const data = await res.json();
+      if (data && data.error) {
+        appendLog('ERROR', data.error);
+        return;
+      }
+      setEpisodes(data.episodes || []);
+      setSelectedEpisodeIndex(-1);
+      setSplitModalOpen(false);
+      setLibraryRefreshKey((k) => k + 1);
+      setSystemStatus('Ready');
+      setStageBadge('Ready');
+      setProgressPct(0);
+      setStageHeadline(`${(data.episodes || []).length} episodes ready — pick one in the video panel.`);
+      appendLog('SUCCESS', `Split complete: ${(data.episodes || []).length} episodes ready.`);
+    } catch (err) {
+      appendLog('ERROR', `Split failed: ${err.message || err}`);
+      setStageBadge('Error');
+      setStageHeadline('Could not split the video.');
+    } finally {
+      setIsSplitting(false);
+      setIsRunning(false);
+    }
+  };
+
+  const handleKeepWhole = () => {
+    setSplitModalOpen(false);
+    setEpisodes([]);
+    setSelectedEpisodeIndex(-1);
+    setStageHeadline('Video ready. Press Start to dub the full video.');
+  };
+
+  const handleSelectEpisode = (index) => {
+    setSelectedEpisodeIndex(index);
+    if (index >= 0 && episodes[index]) {
+      setUrl(episodes[index].path);
+      setStageHeadline(`${episodes[index].title} selected. Press Start to dub this episode.`);
+      appendLog('INFO', `Selected ${episodes[index].title} (${episodes[index].duration_str}).`);
+    } else if (preparedSource?.source_path) {
+      setUrl(preparedSource.source_path);
+      setStageHeadline('Full video selected. Press Start to dub.');
+      appendLog('INFO', 'Selected full video.');
+    }
+  };
+
+  const handleSelectEpisodeFromLibrary = (movie, ep, index) => {
+    setPreparedSource({
+      id: movie.id,
+      title: movie.title,
+      source_path: movie.source_path,
+      duration: movie.duration,
+      item_dir: movie.item_dir,
+    });
+    setEpisodes(movie.episodes || []);
+    setSelectedEpisodeIndex(index);
+    setSelectedVideoMeta({
+      title: movie.title,
+      duration: movie.duration,
+      thumbnail: '',
+      uploader: '',
+    });
+    setCompletedData(null);
+    setActiveTab('editor');
+    if (ep?.path) setUrl(ep.path);
+    setSystemStatus('Ready');
+    setStageBadge('Ready');
+    setStageHeadline(`${ep?.title || 'Episode'} ready. Press Start to dub.`);
+    appendLog('SUCCESS', `Loaded ${ep?.title || 'episode'} of "${movie.title}".`);
+  };
+
+  const handleStartPipeline = () => {
+    if (episodes.length > 0 && selectedEpisodeIndex >= 0 && episodes[selectedEpisodeIndex]) {
+      const ep = episodes[selectedEpisodeIndex];
+      const label = `${preparedSource?.title || selectedVideoMeta?.title || 'Video'} - ${ep.title}`;
+      return startDub(ep.path, label);
+    }
+    if (preparedSource?.source_path) {
+      return startDub(preparedSource.source_path, preparedSource.title || selectedVideoMeta?.title || '');
+    }
+    return handlePrepare();
+  };
+
   const handleCancelPipeline = async () => {
     try {
       appendLog('WARN', 'Cancellation requested by user...');
@@ -360,6 +591,7 @@ export default function Home() {
       try {
         const filePath = await window.electronAPI.selectFile();
         if (filePath) {
+          resetPreparedFlow();
           setUrl(filePath);
           setSelectedVideoMeta(null);
           appendLog('INFO', `Selected local file: ${filePath}`);
@@ -386,6 +618,7 @@ export default function Home() {
       const res = await fetch('/api/upload', { method: 'POST', body: form });
       const data = await res.json();
       if (data && data.path) {
+        resetPreparedFlow();
         setUrl(data.path);
         setSelectedVideoMeta(null);
         appendLog('SUCCESS', `Uploaded to server: ${data.path}`);
@@ -478,6 +711,7 @@ export default function Home() {
 
   // Called from MovieExplorerView / MovieSearchModal
   const handleSelectMovieForDubbing = (movie) => {
+    resetPreparedFlow();
     setUrl(movie.url);
     setSelectedVideoMeta({
       title: movie.title,
@@ -549,10 +783,19 @@ export default function Home() {
               onOpenExternal={handleOpenExternalVideo}
               videoRef={setVideoEl}
               onClearVideo={() => {
+                resetPreparedFlow();
                 setUrl('');
                 setSelectedVideoMeta(null);
                 setCompletedData(null);
               }}
+            />
+            <EpisodePicker
+              title={preparedSource?.title || selectedVideoMeta?.title || ''}
+              episodes={episodes}
+              selectedIndex={selectedEpisodeIndex}
+              onSelect={handleSelectEpisode}
+              onDub={handleStartPipeline}
+              dubbing={isRunning}
             />
             <VoiceSelection
               voiceEngine={voiceEngine}
@@ -606,6 +849,7 @@ export default function Home() {
             <SuccessBanner
               completedData={completedData}
               onPlayVideo={() => handlePlayVideoPath(completedData?.outputPath, completedData?.downloadUrl)}
+              onPlayEpisode={(ep) => handlePlayVideoPath(ep?.outputPath, ep?.downloadUrl)}
               onRevealFile={() => handleRevealPath(completedData?.outputPath)}
             />
             <PipelineProgress
@@ -632,6 +876,15 @@ export default function Home() {
           <MediaLibraryView
             onPlayVideoPath={handlePlayVideoPath}
             onRevealPath={handleRevealPath}
+            onOpenFolder={handleOpenOutputDir}
+          />
+        )}
+
+        {activeTab === 'episodes' && (
+          <EpisodesView
+            refreshKey={libraryRefreshKey}
+            onSelectEpisode={handleSelectEpisodeFromLibrary}
+            onPlayEpisode={(path) => handlePlayVideoPath(path)}
             onOpenFolder={handleOpenOutputDir}
           />
         )}
@@ -671,6 +924,17 @@ export default function Home() {
         onClose={() => setTheaterMedia(null)}
         onOpenExternal={handleOpenExternalVideo}
         onRevealPath={handleRevealPath}
+      />
+
+      {/* Episode split prompt after download */}
+      <EpisodeSplitModal
+        isOpen={splitModalOpen}
+        title={preparedSource?.title || selectedVideoMeta?.title || ''}
+        duration={preparedSource?.duration || 0}
+        loading={isSplitting}
+        onSplit={handleSplitEpisodes}
+        onKeepWhole={handleKeepWhole}
+        onClose={() => setSplitModalOpen(false)}
       />
 
       {/* Hidden file input for file upload fallback */}
