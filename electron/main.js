@@ -5,7 +5,7 @@ const http = require('http');
 
 let mainWindow = null;
 let pythonProcess = null;
-const BACKEND_PORT = process.env.KHMERDUB_PORT || 8080;
+const BACKEND_PORT = process.env.SOMRAIYLG_PORT || 8080;
 const IS_DEV = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
 function findPythonBinary() {
@@ -32,8 +32,8 @@ function startPythonBackend() {
 
   const env = {
     ...process.env,
-    KHMERDUB_PORT: String(BACKEND_PORT),
-    KHMERDUB_HOST: '127.0.0.1',
+    SOMRAIYLG_PORT: String(BACKEND_PORT),
+    SOMRAIYLG_HOST: '127.0.0.1',
     PYTHONUNBUFFERED: '1',
   };
 
@@ -112,7 +112,7 @@ async function createWindow() {
     height: 880,
     minWidth: 1080,
     minHeight: 700,
-    title: 'KhmerDubStudio - AI Video Dubbing Studio',
+    title: 'SOMRAIY LG - AI Video Dubbing Studio',
     backgroundColor: '#09090b',
     titleBarStyle: 'default',
     webPreferences: {

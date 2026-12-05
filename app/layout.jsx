@@ -1,7 +1,7 @@
 import './globals.css';
 
 export const metadata = {
-  title: 'KhmerDubStudio - AI Video Dubbing Studio',
+  title: 'SOMRAIY LG - AI Video Dubbing Studio',
   description: 'AI Video Dubbing Desktop Application for Khmer Language',
 };
 

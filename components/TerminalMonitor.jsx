@@ -72,7 +72,7 @@ export default function TerminalMonitor({
       >
         {logs.length === 0 ? (
           <div className="text-zinc-400 dark:text-zinc-500 italic">
-            [System initialized] KhmerDubStudio ready. Enter a video URL or search online to begin.
+            [System initialized] SOMRAIY LG ready. Enter a video URL or search online to begin.
           </div>
         ) : (
           logs.map((item, idx) => (

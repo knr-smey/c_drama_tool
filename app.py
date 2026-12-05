@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-KhmerDubStudio - AI Video Dubbing Desktop Application
-A cross-platform desktop (Windows / macOS / Linux) application built with pywebview,
-Tailwind CSS, and AI libraries. It can also run headless as a browser-based web app
-(used by the Docker image) via `python app.py --web` or `python server.py`.
+SOMRAIY LG - AI Video Dubbing engine.
+
+This module holds the dubbing pipeline (DubbingAPI). It is served over HTTP by
+server.py, which also serves the Next.js UI build (out/). The desktop app is the
+Electron shell in electron/, which starts server.py automatically.
 
 Pipeline Stages:
 1. Media Ingestion: Download MP4 video and audio stream using yt-dlp (or handle local file).
@@ -32,11 +33,6 @@ try:
     import numpy as np
 except ImportError:
     np = None
-
-try:
-    import webview
-except ImportError:
-    webview = None
 
 # Suppress huggingface symlink warning on standard Windows installs
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
@@ -106,7 +102,8 @@ ensure_pyav_compatibility()
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(APP_ROOT, "output")
 STEMS_DIR = os.path.join(OUTPUT_DIR, "stems")
-WEB_DIR = os.path.join(APP_ROOT, "web")
+# Static Next.js build produced by `npm run build` (output: export)
+UI_DIR = os.path.join(APP_ROOT, "out")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(STEMS_DIR, exist_ok=True)
@@ -480,11 +477,10 @@ def group_lines_for_speech(segments: list, max_gap: float = 0.6, max_length: flo
 
 class DubbingAPI:
     """
-    Exposed pywebview JavaScript API interface and pipeline orchestrator.
+    Dubbing pipeline orchestrator, driven over HTTP by server.py.
     """
 
     def __init__(self):
-        self._window = None
         self._global_aborted = False
         self._tls = threading.local()
         self._current_cancel_event = None
@@ -502,7 +498,7 @@ class DubbingAPI:
             "segments": [],
         }
         self._ffmpeg_path = resolve_ffmpeg_path()
-        # Optional callback(event_name, data) for non-pywebview hosts (web server mode)
+        # callback(event_name, data) set by server.py to stream events to the UI
         self._event_sink = None
         self._voice_note = ""  # shown when part of a job could not use the natural voice
         self._search_session = None
@@ -552,37 +548,16 @@ class DubbingAPI:
         self._search_session = session
         return session
 
-    def _set_window(self, window):
-        self._window = window
-
     def _set_event_sink(self, sink):
         self._event_sink = sink
 
     def _broadcast(self, event_name: str, data: dict):
-        """Dispatches structured events to the webview UI and/or an external sink."""
+        """Dispatches structured events to the event sink (server.py -> SSE)."""
         if self._event_sink:
             try:
                 self._event_sink(event_name, data)
             except Exception as e:
                 print(f"[Event Sink Error] {e}", file=sys.stderr)
-        if not self._window:
-            return
-        try:
-            json_str = json.dumps(data)
-            # Invoke direct window handler if available; fallback to CustomEvent dispatch
-            js_code = (
-                f"(function() {{"
-                f"  const payload = {json_str};"
-                f"  if (typeof window.{event_name} === 'function') {{"
-                f"    window.{event_name}(payload);"
-                f"  }} else {{"
-                f"    window.dispatchEvent(new CustomEvent('{event_name}', {{ detail: payload }}));"
-                f"  }}"
-                f"}})();"
-            )
-            self._window.evaluate_js(js_code)
-        except Exception as e:
-            print(f"[Broadcast Error] {e}", file=sys.stderr)
 
     def _emit_progress(self, stage: int, stage_name: str, progress: float, message: str = "",
                       log_level: str = "INFO", log_text: str = "", khmer_text: str = None,
@@ -720,22 +695,6 @@ class DubbingAPI:
         )
         self._broadcast("onJobCancelled", {"message": "Operation cancelled by user."})
         return {"status": "cancelled"}
-
-    def select_local_file(self) -> dict:
-        """Native file dialog to pick an existing video file."""
-        if not self._window:
-            return {"error": "Window not initialized"}
-        try:
-            result = self._window.create_file_dialog(
-                webview.OPEN_DIALOG,
-                allow_multiple=False,
-                file_types=('Video Files (*.mp4;*.mkv;*.mov;*.webm;*.avi)', 'All files (*.*)')
-            )
-            if result and len(result) > 0:
-                return {"path": result[0]}
-            return {"path": None}
-        except Exception as e:
-            return {"error": str(e)}
 
     def _extract_youtubei_page(self, data: dict) -> tuple:
         """Extracts video items and next continuation token from youtubei search JSON."""
@@ -1020,14 +979,9 @@ class DubbingAPI:
         return {"items": items, "count": len(items), "output_dir": OUTPUT_DIR}
 
     def close_app(self) -> dict:
-        """Force quits the desktop application immediately."""
+        """Force quits the backend process immediately."""
         def _force_exit():
             time.sleep(0.15)
-            if self._window:
-                try:
-                    self._window.destroy()
-                except Exception:
-                    pass
             os._exit(0)
         threading.Thread(target=_force_exit, daemon=True).start()
         return {"status": "quitting"}
@@ -1529,7 +1483,8 @@ class DubbingAPI:
                     "deepseek/deepseek-chat:free",
                     "meta-llama/llama-3.3-70b-instruct:free",
                     "qwen/qwen-2.5-72b-instruct:free",
-                    "google/gemini-2.0-flash-thinking-exp:free"
+                    "google/gemini-2.0-flash-thinking-exp:free",
+                    "openrouter/free"
                 ]
             elif is_groq:
                 endpoint = "https://api.groq.com/openai/v1/chat/completions"
@@ -1543,8 +1498,8 @@ class DubbingAPI:
                 "Content-Type": "application/json"
             }
             if is_openrouter:
-                headers["HTTP-Referer"] = "https://github.com/KhmerDubStudio"
-                headers["X-Title"] = "KhmerDubStudio"
+                headers["HTTP-Referer"] = "https://github.com/somraiylg"
+                headers["X-Title"] = "SOMRAIY LG"
 
             for model_name in candidate_models:
                 payload = {
@@ -1698,7 +1653,7 @@ class DubbingAPI:
             is_groq = key.startswith("gsk_")
             is_openai_style = is_openrouter or is_groq or (key.startswith("sk-") and not is_openrouter)
 
-            engine_name = "OpenRouter (Gemini 2.0 Free)" if is_openrouter else ("Groq AI" if is_groq else "Gemini AI")
+            engine_name = "OpenRouter (free models)" if is_openrouter else ("Groq AI" if is_groq else "Gemini AI")
             self._emit_progress(
                 stage=4,
                 stage_name="Translation",
@@ -1760,16 +1715,14 @@ class DubbingAPI:
                     # OpenRouter / Groq / OpenAI compatible endpoint
                     if is_openrouter:
                         endpoint = "https://openrouter.ai/api/v1/chat/completions"
+                        # Free models only, so an account with credits is never billed.
+                        # openrouter/free picks any available free model as a last resort.
                         candidate_models = [
-                            "google/gemini-2.0-flash-001",
-                            "deepseek/deepseek-chat",
-                            "qwen/qwen-2.5-72b-instruct",
-                            "meta-llama/llama-3.3-70b-instruct",
-                            "deepseek/deepseek-r1:free",
                             "deepseek/deepseek-chat:free",
                             "qwen/qwen-2.5-72b-instruct:free",
                             "meta-llama/llama-3.3-70b-instruct:free",
-                            "google/gemini-2.0-flash-thinking-exp:free"
+                            "deepseek/deepseek-r1:free",
+                            "openrouter/free"
                         ]
                     elif is_groq:
                         endpoint = "https://api.groq.com/openai/v1/chat/completions"
@@ -1783,8 +1736,8 @@ class DubbingAPI:
                         "Content-Type": "application/json"
                     }
                     if is_openrouter:
-                        headers["HTTP-Referer"] = "https://github.com/KhmerDubStudio"
-                        headers["X-Title"] = "KhmerDubStudio"
+                        headers["HTTP-Referer"] = "https://github.com/somraiylg"
+                        headers["X-Title"] = "SOMRAIY LG"
 
                     for model_name in candidate_models:
                         payload = {
@@ -2391,7 +2344,7 @@ class DubbingAPI:
 
         safe_title = sanitize_filename(title)
         voice_short = "Piseth" if "Piseth" in voice_name else "Sreymom"
-        output_filename = f"{safe_title}_KhmerDub_{voice_short}_{int(time.time())}.mp4"
+        output_filename = f"{safe_title}_SomraiyLG_{voice_short}_{int(time.time())}.mp4"
         final_output_path = os.path.join(OUTPUT_DIR, output_filename)
 
         # Probe the source video codec. Widely-playable codecs (H.264/HEVC) can be
@@ -2495,61 +2448,9 @@ class DubbingAPI:
 
 
 def main():
-    """Application entrypoint (desktop GUI by default, browser server with --web)."""
-    if "--web" in sys.argv or os.environ.get("KHMERDUB_MODE", "").lower() == "web":
-        from server import run_server
-        run_server()
-        return
-
-    # Single-instance lock: prevents multiple stacked windows from opening
-    global _app_lock_file
-    try:
-        import tempfile
-        lock_path = os.path.join(tempfile.gettempdir(), "khmerdubstudio_instance.lock")
-        _app_lock_file = open(lock_path, "a+")
-        if sys.platform != "win32":
-            import fcntl
-            fcntl.flock(_app_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:
-            import msvcrt
-            msvcrt.locking(_app_lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-    except Exception:
-        print("[INFO] Another instance of KhmerDubStudio is already running. Exiting duplicate.")
-        sys.exit(0)
-
-    html_path = os.path.join(WEB_DIR, "index.html")
-    if not os.path.isfile(html_path):
-        print(f"Error: Frontend file not found at {html_path}", file=sys.stderr)
-        sys.exit(1)
-
-    if webview is None:
-        print(
-            "Error: pywebview is not installed. Install desktop dependencies with "
-            "`pip install -r requirements-desktop.txt`, or run browser mode with "
-            "`python app.py --web`.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    api = DubbingAPI()
-
-    window = webview.create_window(
-        title="KhmerDubStudio - AI Video Dubbing Studio",
-        url=html_path,
-        js_api=api,
-        width=1280,
-        height=840,
-        min_size=(1080, 700),
-        background_color="#09090b"
-    )
-
-    api._set_window(window)
-    def _on_close():
-        os._exit(0)
-    window.events.closing += _on_close
-    window.events.closed += _on_close
-    webview.start(debug=False)
-    os._exit(0)
+    """Entrypoint: run the HTTP server (UI + API). Same as `python server.py`."""
+    from server import run_server
+    run_server()
 
 
 if __name__ == "__main__":

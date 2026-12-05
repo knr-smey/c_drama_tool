@@ -8,7 +8,11 @@ __pycache__
 output
 .DS_Store
 .env
-run.bat
-run.sh
-run.command
+node_modules
+.next
+out
+dist
+electron
+SOMRAIY LG.app
+run-desktop.sh
 README.md

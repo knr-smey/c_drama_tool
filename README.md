@@ -1,12 +1,16 @@
-# KhmerDubStudio - AI Video Dubbing Studio
+# SOMRAIY LG - AI Video Dubbing Studio
 
-**KhmerDubStudio** is an AI video dubbing application built with **Python**, **Tailwind CSS**, and AI speech/audio libraries. It automatically transcribes, translates, synthesizes, and remuxes videos into Khmer neural voiceovers (`km-KH`).
+**SOMRAIY LG** is an AI video dubbing application. A **Python** engine transcribes, translates, synthesizes, and remuxes videos into Khmer neural voiceovers (`km-KH`); the UI is **Next.js + Tailwind CSS**, shown in an **Electron** desktop window.
 
-It runs three ways:
+Two runtimes, each with one job:
 
-- **macOS / Linux desktop** — native window via `pywebview`
-- **Windows desktop** — native window via `pywebview` (Edge WebView2)
-- **Docker / browser** — headless HTTP server, drive the same UI from any browser
+- **Python** — the dubbing engine and HTTP API (`app.py`, `server.py`)
+- **Node.js** — the UI (`app/`, `components/`) and the Electron desktop shell (`electron/`)
+
+It runs two ways:
+
+- **Desktop** — Electron window; it starts the Python server for you
+- **Docker / browser** — one container serves the UI and API on port 8080
 
 ---
 
@@ -49,47 +53,43 @@ It runs three ways:
 
 ## 🛠️ Tech Stack & Requirements
 
-- **Runtime**: Python 3.10+
-- **Desktop GUI**: `pywebview` (WKWebView on macOS, Edge WebView2 on Windows, GTK/WebKit on Linux)
-- **Web/Docker mode**: `Flask` + Server-Sent Events
+- **Runtimes**: Python 3.10+ (engine) and Node.js 18+ with npm (UI)
+- **Desktop shell**: Electron
+- **API**: `Flask` + Server-Sent Events
 - **Speech Recognition**: `faster-whisper` (`ctranslate2`, `int8` CPU inference)
 - **Translation**: `deep-translator`
 - **Neural TTS**: `edge-tts` (Microsoft Edge Neural Voices)
 - **Media Engine**: `ffmpeg` (system executable or automatic `imageio-ffmpeg` provider) & `yt-dlp`
-- **Frontend**: HTML5, ES6 JavaScript, Tailwind CSS (via CDN), Lucide Icons
+- **Frontend**: Next.js 14 (static export), React, Tailwind CSS, Lucide Icons
 
 ---
 
 ## 📦 Installation & Running
 
-### Option A: macOS desktop
+### Option A: Desktop (macOS / Windows / Linux)
 
-1. Install Python 3.10+ and ffmpeg:
+1. Install Python 3.10+, Node.js 18+, and ffmpeg (macOS: `brew install ffmpeg`).
+2. One-time setup (creates `.venv`, installs Python and npm packages):
    ```bash
-   brew install ffmpeg
+   npm run setup
    ```
-2. Launch the app:
+   On Windows, run the equivalent by hand: `python -m venv .venv`, `.venv\Scripts\pip install -r requirements.txt`, `npm install`.
+3. Launch:
    ```bash
-   chmod +x run.sh run.command
-   ./run.sh
+   npm run dev        # development: hot reload, UI on :3000
+   npm run desktop    # production: builds the UI to out/, then opens Electron
    ```
-   Or double-click `run.command` in Finder. The launcher creates a `.venv`, installs `requirements-desktop.txt`, and opens the native window.
+   `./run-desktop.sh` or double-clicking `SOMRAIY LG.app` runs `npm run dev`.
 
-Manual equivalent:
+Electron starts `server.py` (port 8080) with the `.venv` Python automatically.
+
+> If macOS blocks the app, allow `Terminal`/`Electron` under **System Settings → Privacy & Security**.
+
+### Option B: Browser only, no Docker
+
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-desktop.txt
-python app.py
-```
-
-> If macOS blocks the app, allow `Python`/`Terminal` under **System Settings → Privacy & Security**.
-
-### Option B: Windows desktop
-
-Double-click `run.bat`, or run:
-```cmd
-run.bat
+npm run build      # writes the static UI to out/
+npm run server     # python3 server.py — UI + API on http://localhost:8080
 ```
 
 ### Option C: Docker (macOS, Linux, Windows with Docker Desktop)
@@ -98,7 +98,7 @@ run.bat
 docker compose up --build
 ```
 
-Then open **http://localhost:8080** in your browser.
+Then open **http://localhost:8080** in your browser. The image builds the Next.js UI in a Node stage and serves it from the Python container.
 
 - Finished videos appear in `./output/` on your host (mounted into the container).
 - Use **“Select local video file”** to upload a local video from your computer into the container.
@@ -107,13 +107,13 @@ Then open **http://localhost:8080** in your browser.
 
 Without Compose:
 ```bash
-docker build -t khmerdubstudio .
-docker run --rm -p 8080:8080 -v "$(pwd)/output:/app/output" khmerdubstudio
+docker build -t somraiylg .
+docker run --rm -p 8080:8080 -v "$(pwd)/output:/app/output" somraiylg
 ```
 
 ### ffmpeg resolution
 
-KhmerDubStudio automatically detects `ffmpeg`/`ffprobe` from:
+SOMRAIY LG automatically detects `ffmpeg`/`ffprobe` from:
 1. System `PATH`
 2. `imageio-ffmpeg` bundled binary (included in requirements)
 3. `./bin/ffmpeg` (or `ffmpeg.exe` on Windows)
@@ -147,32 +147,30 @@ KhmerDubStudio automatically detects `ffmpeg`/`ffprobe` from:
 ## 📁 File Structure
 
 ```
-c_drama_tool/
-├── app.py                   # pywebview API bridge, threading, & 6-stage pipeline
-├── server.py                # Flask web/Docker mode (HTTP + SSE, upload/download)
-├── requirements.txt         # Core pipeline + web dependencies (Docker)
-├── requirements-desktop.txt # Core + pywebview (Windows/macOS/Linux desktop)
-├── run.bat                  # One-click Windows launcher
-├── run.sh                   # macOS/Linux virtualenv launcher
-├── run.command              # Double-click macOS launcher
-├── Dockerfile               # Headless web-server image
+somraiylg/
+├── app.py                   # Dubbing engine (DubbingAPI, 6-stage pipeline)
+├── server.py                # Flask server: /api endpoints, SSE, serves out/
+├── requirements.txt         # Python dependencies
+├── app/ components/ lib/    # Next.js UI
+├── next.config.js           # dev: proxies /api to :8080; build: static export to out/
+├── electron/                # Desktop shell (starts server.py, native file dialog)
+├── package.json             # npm scripts: setup, dev, desktop, build, server
+├── run-desktop.sh           # Shortcut for `npm run dev`
+├── SOMRAIY LG.app           # Double-click macOS launcher (`npm run dev`)
+├── Dockerfile               # Two-stage image: build UI (Node), run server (Python)
 ├── docker-compose.yml       # Ports + output/model volume mounts
-├── .dockerignore
-├── README.md
-├── web/
-│   └── index.html           # Desktop GUI / browser UI (Tailwind, Lucide, JS bridge)
+├── out/                     # Built UI (generated by `npm run build`)
 └── output/                  # Created automatically (mounted in Docker)
     ├── uploads/             # Videos uploaded through the browser
     ├── stems/               # Temporary audio stems and TTS chunks (per job)
-    └── *_KhmerDub_*.mp4     # Finished exported dubbed videos
+    └── *_SomraiyLG_*.mp4    # Finished exported dubbed videos
 ```
 
 ---
 
 ## 🛡️ Concurrency & Error Handling
 - **Thread Isolation**: All heavy downloads, AI inference, translation queries, and ffmpeg muxing jobs run inside a non-blocking `threading.Thread(daemon=True)`. The UI never freezes.
-- **Bi-Directional Bridge (desktop)**: Python pushes updates via `window.evaluate_js()` using the structured event system (`onEngineUpdate`, `onJobComplete`, `onJobError`).
-- **HTTP Bridge (Docker/browser)**: The same events stream to the browser through `/api/events` (Server-Sent Events).
+- **Event Stream**: Python pushes structured events (`onEngineUpdate`, `onJobComplete`, `onJobError`) to the UI through `/api/events` (Server-Sent Events), in both desktop and Docker modes.
 - **Graceful Diagnostics**: Subprocess failures (e.g. invalid URL, corrupt audio) emit exact stderr to the console and re-enable controls.
 
 ---
@@ -189,5 +187,5 @@ c_drama_tool/
 
 ## ⚠️ Notes
 - Dubbing requires outbound internet access (yt-dlp, Google Translate, Edge TTS, and Whisper model download on first run).
-- In Docker, the first run downloads the Whisper model into the `khmerdub_models` volume, so later runs start faster.
+- In Docker, the first run downloads the Whisper model into the `somraiylg_models` volume, so later runs start faster.
 - On Apple Silicon, `faster-whisper` runs on CPU with `int8`; expect slower transcription for `medium` models.

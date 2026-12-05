@@ -1,28 +1,31 @@
 {
-  "name": "c_drama_tool",
+  "name": "somraiylg",
   "version": "1.0.0",
-  "description": "KhmerDubStudio - AI Video Dubbing Desktop Application in Next.js & Electron",
+  "description": "SOMRAIY LG - AI Video Dubbing Desktop Application (Next.js + Electron UI, Python engine)",
   "main": "electron/main.js",
   "scripts": {
     "dev:next": "next dev",
     "dev:electron": "wait-on http://localhost:3000 && electron .",
     "dev": "cross-env NODE_ENV=development concurrently -k -n \"NEXT,DESKTOP\" -c \"cyan,magenta\" \"npm run dev:next\" \"npm run dev:electron\"",
     "build": "next build",
-    "start": "next start",
-    "desktop": "cross-env NODE_ENV=production electron .",
+    "desktop": "npm run build && cross-env NODE_ENV=production electron .",
     "dist:mac": "npm run build && electron-builder --mac --dir",
-    "app": "npm run dev"
+    "app": "npm run dev",
+    "setup": "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt && npm install",
+    "server": "python3 server.py"
   },
   "build": {
-    "appId": "com.khmerdubstudio.desktop",
-    "productName": "KhmerDubStudio",
+    "appId": "com.somraiylg.desktop",
+    "productName": "SOMRAIY LG",
     "mac": {
       "category": "public.app-category.video",
-      "target": ["dir"]
+      "target": [
+        "dir"
+      ]
     },
     "files": [
       "electron/**/*",
-      ".next/**/*",
+      "out/**/*",
       "package.json"
     ]
   },

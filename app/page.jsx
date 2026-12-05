@@ -68,7 +68,7 @@ export default function Home() {
   // Load saved theme on mount
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      const savedTheme = localStorage.getItem('khmerdub_theme') || 'light';
+      const savedTheme = localStorage.getItem('somraiylg_theme') || 'light';
       setTheme(savedTheme);
       if (savedTheme === 'dark') {
         document.documentElement.classList.add('dark');
@@ -82,7 +82,7 @@ export default function Home() {
     const nextTheme = theme === 'dark' ? 'light' : 'dark';
     setTheme(nextTheme);
     if (typeof window !== 'undefined') {
-      localStorage.setItem('khmerdub_theme', nextTheme);
+      localStorage.setItem('somraiylg_theme', nextTheme);
       if (nextTheme === 'dark') {
         document.documentElement.classList.add('dark');
       } else {

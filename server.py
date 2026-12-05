@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-KhmerDubStudio - Headless web server mode.
+SOMRAIY LG - HTTP server (UI + API).
 
-Serves the same dashboard UI over HTTP so the dubbing pipeline can run inside a
-Docker container (or any headless machine) and be driven from a normal browser.
-Progress events are streamed to the browser with Server-Sent Events (SSE).
+Serves the built Next.js UI (out/, from `npm run build`) and the /api endpoints
+that drive the dubbing pipeline. Used by the Electron desktop app, by Docker and
+by any browser. Progress events are streamed with Server-Sent Events (SSE).
+During `npm run dev`, Next.js serves the UI on :3000 and proxies /api here.
 """
 
 import json
@@ -17,10 +18,10 @@ import urllib.parse
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
-from app import OUTPUT_DIR, WEB_DIR, DubbingAPI
+from app import OUTPUT_DIR, UI_DIR, DubbingAPI
 
-HOST = os.environ.get("KHMERDUB_HOST", "0.0.0.0")
-PORT = int(os.environ.get("KHMERDUB_PORT", "8080"))
+HOST = os.environ.get("SOMRAIYLG_HOST", "0.0.0.0")
+PORT = int(os.environ.get("SOMRAIYLG_PORT", "8080"))
 
 UPLOAD_DIR = os.path.join(OUTPUT_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -50,16 +51,22 @@ api._set_event_sink(_event_sink)
 
 
 @app.get("/")
-def index():
-    with open(os.path.join(WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
-        html = fh.read()
-    # Mark the page as server mode so the UI uses HTTP instead of the pywebview bridge.
-    marker = "<script>window.__KHMERDUB_SERVER_MODE__ = true;</script>"
-    if "</head>" in html:
-        html = html.replace("</head>", marker + "\n</head>", 1)
-    else:
-        html = marker + html
-    return Response(html, mimetype="text/html")
+@app.get("/<path:path>")
+def ui(path: str = ""):
+    """Serve the static Next.js export; /api/* routes are matched first."""
+    if not os.path.isfile(os.path.join(UI_DIR, "index.html")):
+        return Response(
+            "UI build not found. Run `npm run build` to create out/, "
+            "or use `npm run dev` and open http://localhost:3000.",
+            status=503,
+            mimetype="text/plain",
+        )
+    if path.startswith("api/"):
+        return jsonify({"error": "Not found"}), 404
+    for candidate in (path, f"{path}.html", os.path.join(path, "index.html")):
+        if candidate and os.path.isfile(os.path.join(UI_DIR, candidate)):
+            return send_from_directory(UI_DIR, candidate)
+    return send_from_directory(UI_DIR, "index.html")
 
 
 @app.get("/api/health")
@@ -212,7 +219,7 @@ def events():
 
 
 def run_server():
-    print(f"KhmerDubStudio web mode running at http://{HOST}:{PORT}")
+    print(f"SOMRAIY LG web mode running at http://{HOST}:{PORT}")
     print(f"Output directory: {OUTPUT_DIR}")
     app.run(host=HOST, port=PORT, threaded=True, debug=False)
 

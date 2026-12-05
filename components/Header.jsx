@@ -15,16 +15,10 @@ export default function Header({
 }) {
   return (
     <header className="h-12 bg-white dark:bg-[#121319] border-b border-[#ebe7df] dark:border-[#22242c] px-4 flex items-center justify-between shrink-0 z-20 select-none transition-colors duration-200">
-      {/* Left: Window Traffic Lights + Studio Brand */}
+      {/* Left: Studio Brand */}
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-1.5 pr-2">
-          <span className="w-3 h-3 rounded-full bg-[#ff5f56] inline-block" />
-          <span className="w-3 h-3 rounded-full bg-[#ffbd2e] inline-block" />
-          <span className="w-3 h-3 rounded-full bg-[#27c93f] inline-block" />
-        </div>
-        <div className="h-4 w-px bg-zinc-300 dark:bg-zinc-700/60" />
         <h1 className="text-xs font-bold tracking-tight text-zinc-900 dark:text-white flex items-center gap-1">
-          KhmerDub<span className="text-dash-orange font-extrabold">Studio</span>
+          SOMRAIY <span className="text-dash-orange font-extrabold">LG</span>
         </h1>
       </div>
 
@@ -88,6 +82,13 @@ export default function Header({
         >
           <Power className="w-3.5 h-3.5" />
         </button>
+
+        {/* Window Traffic Lights */}
+        <div className="flex items-center gap-1.5 pl-2 ml-0.5 border-l border-zinc-300 dark:border-zinc-700/60">
+          <span className="w-3 h-3 rounded-full bg-[#ff5f56] inline-block" />
+          <span className="w-3 h-3 rounded-full bg-[#ffbd2e] inline-block" />
+          <span className="w-3 h-3 rounded-full bg-[#27c93f] inline-block" />
+        </div>
       </div>
     </header>
   );
