@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import Sidebar from '@/components/Sidebar';
 import Header from '@/components/Header';
-import MediaSource from '@/components/MediaSource';
 import VoiceSelection from '@/components/VoiceSelection';
 import EngineParameters from '@/components/EngineParameters';
-import TimelineTrack from '@/components/TimelineTrack';
+import PipelineProgress from '@/components/PipelineProgress';
+import SubtitleGrid from '@/components/SubtitleGrid';
+import SubtitleTimeline from '@/components/SubtitleTimeline';
 import TerminalMonitor from '@/components/TerminalMonitor';
 import SuccessBanner from '@/components/SuccessBanner';
 import MovieSearchModal from '@/components/MovieSearchModal';
@@ -18,7 +19,8 @@ import MovieExplorerView from '@/components/views/MovieExplorerView';
 import MediaLibraryView from '@/components/views/MediaLibraryView';
 import SettingsView from '@/components/views/SettingsView';
 
-import { Play, XCircle } from 'lucide-react';
+import { upsertSegment } from '@/lib/subtitles';
+import { friendlyError, stepLabel } from '@/lib/messages';
 
 export default function Home() {
   // Theme State ('light' | 'dark')
@@ -31,6 +33,7 @@ export default function Home() {
   const [url, setUrl] = useState('');
   const [voice, setVoice] = useState('km-KH-PisethNeural');
   const [vocalEnhancer, setVocalEnhancer] = useState('studio_human');
+  const [voiceEngine, setVoiceEngine] = useState('edge'); // 'edge' | 'gemini'
   const [whisperModel, setWhisperModel] = useState('base');
   const [speechRate, setSpeechRate] = useState('+0%');
   const [audioDelay, setAudioDelay] = useState(250);
@@ -43,8 +46,8 @@ export default function Home() {
   const [isRunning, setIsRunning] = useState(false);
   const [systemStatus, setSystemStatus] = useState('Ready');
   const [currentStage, setCurrentStage] = useState(0);
-  const [stageBadge, setStageBadge] = useState('Idle');
-  const [stageHeadline, setStageHeadline] = useState('Ready to initialize dubbing pipeline');
+  const [stageBadge, setStageBadge] = useState('Ready');
+  const [stageHeadline, setStageHeadline] = useState('Add a video to start.');
   const [progressPct, setProgressPct] = useState(0);
   const [completedData, setCompletedData] = useState(null);
   const [ingestedSourcePath, setIngestedSourcePath] = useState('');
@@ -52,6 +55,12 @@ export default function Home() {
   const [theaterMedia, setTheaterMedia] = useState(null);
   const [logs, setLogs] = useState([]);
   const [autoScroll, setAutoScroll] = useState(true);
+
+  // Subtitle Workspace State
+  const [segments, setSegments] = useState([]);
+  const [activeSegmentId, setActiveSegmentId] = useState(null);
+  const [gridView, setGridView] = useState('grid'); // 'grid' | 'log'
+  const [videoEl, setVideoEl] = useState(null); // the preview's <video>, when it has one
 
   // Quick Modal State
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -87,6 +96,7 @@ export default function Home() {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('gemini_api_key');
       if (saved) setGeminiKey(saved);
+      setVoiceEngine(localStorage.getItem('voice_engine') || 'edge');
     }
   }, []);
 
@@ -96,6 +106,14 @@ export default function Home() {
       localStorage.setItem('gemini_api_key', geminiKey.trim());
     }
   }, [geminiKey]);
+
+  // OpenRouter, OpenAI (sk-) and Groq (gsk_) keys work for translation but not for the Gemini voice
+  const hasGoogleKey = Boolean(geminiKey.trim()) && !/^(sk-|gsk_)/.test(geminiKey.trim());
+
+  const handleVoiceEngineChange = (engine) => {
+    setVoiceEngine(engine);
+    localStorage.setItem('voice_engine', engine);
+  };
 
   // Connect to SSE event stream
   useEffect(() => {
@@ -114,14 +132,22 @@ export default function Home() {
           if (data.stage) {
             setCurrentStage(parseInt(data.stage, 10));
           }
-          if (data.stage_name) {
-            setStageBadge(`Stage ${data.stage || ''}: ${data.stage_name}`);
+          if (data.stage_name === 'Error') {
+            setStageBadge('Error');
+            setStageHeadline(friendlyError(data.message));
+          } else if (data.stage_name === 'Cancelled') {
+            setStageBadge('Cancelled');
+            setStageHeadline('You stopped the dubbing.');
+          } else {
+            if (data.stage) setStageBadge(stepLabel(data.stage));
+            if (data.message) setStageHeadline(data.message);
           }
-          if (data.message) {
-            setStageHeadline(data.message);
+          if (data.segment) {
+            setSegments((prev) => upsertSegment(prev, data.segment));
+            setActiveSegmentId(data.segment.id);
           }
           if (data.log) {
-            appendLog(data.log.level || 'INFO', data.log.text || '', data.log.khmer || null);
+            appendLog(data.log.level || 'INFO', data.log.text || '', data.log.khmer || null, false);
           }
         } catch (err) {
           console.error('Error handling SSE onEngineUpdate:', err);
@@ -144,8 +170,8 @@ export default function Home() {
           const data = JSON.parse(e.data);
           setProgressPct(100);
           setCurrentStage(6);
-          setStageBadge('Completed');
-          setStageHeadline('Khmer dubbed video exported successfully!');
+          setStageBadge('Done');
+          setStageHeadline(`Your Khmer video is ready! ${data.note || ''}`);
           setIsRunning(false);
           setSystemStatus('Ready');
 
@@ -159,6 +185,14 @@ export default function Home() {
           setCompletedData(completed);
           setPreviewTab('dubbed');
           appendLog('SUCCESS', `Dubbing complete! File saved at: ${completed.outputPath}`);
+
+          // Fill in any lines missed while the event stream was disconnected
+          fetch('/api/status')
+            .then((res) => (res.ok ? res.json() : null))
+            .then((status) => {
+              if (status?.segments?.length) setSegments(status.segments);
+            })
+            .catch(() => {});
         } catch (err) {
           console.error('Error handling SSE onJobComplete:', err);
         }
@@ -169,9 +203,9 @@ export default function Home() {
           const data = JSON.parse(e.data);
           setIsRunning(false);
           setSystemStatus('Ready');
-          setStageBadge('Failed');
-          setStageHeadline(`Error at Stage ${data.stage || ''}: ${data.error || 'Failed'}`);
-          appendLog('ERROR', `Pipeline error: ${data.error || 'Unknown error'}`);
+          setStageBadge('Error');
+          setStageHeadline(friendlyError(data.error));
+          appendLog('ERROR', friendlyError(data.error), null, false);
         } catch (err) {
           console.error('Error handling SSE onJobError:', err);
         }
@@ -185,7 +219,7 @@ export default function Home() {
           setStageBadge('Cancelled');
           setProgressPct(0);
           setCurrentStage(0);
-          setStageHeadline((data && data.message) || 'Operation cancelled by user.');
+          setStageHeadline('You stopped the dubbing.');
         } catch (err) {
           console.error('Error handling SSE onJobCancelled:', err);
         }
@@ -202,12 +236,13 @@ export default function Home() {
           setIsRunning(true);
           setSystemStatus('Processing');
           if (data.stage) setCurrentStage(parseInt(data.stage, 10));
-          if (data.stage_name) setStageBadge(`Stage ${data.stage || ''}: ${data.stage_name}`);
+          if (data.stage) setStageBadge(stepLabel(data.stage));
           if (data.message) setStageHeadline(data.message);
           if (data.progress !== undefined) {
             setProgressPct(Math.min(100, Math.max(0, Math.round(data.progress))));
           }
           if (data.source_path) setIngestedSourcePath(data.source_path);
+          if (data.segments) setSegments(data.segments);
         }
       })
       .catch(() => {});
@@ -221,23 +256,36 @@ export default function Home() {
   useEffect(() => {
     setIngestedSourcePath('');
     setPreviewTab('source');
+    if (!isRunning) setSegments([]);
   }, [url]);
 
-  const appendLog = (level, message, khmerText = null) => {
+  const appendLog = (level, message, khmerText = null, openOnError = true) => {
     const now = new Date();
     const time = now.toTimeString().split(' ')[0];
     setLogs((prev) => [...prev, { time, level, message, khmerText }]);
+    // Pipeline errors already show in the progress panel; open the log for the rest
+    if (level === 'ERROR' && openOnError) setGridView('log');
   };
+
+  const handleSeek = useCallback((seconds) => {
+    if (videoEl) videoEl.currentTime = seconds;
+  }, [videoEl]);
 
   // Pipeline Actions
   const handleStartPipeline = async () => {
     if (!url.trim()) {
-      appendLog('ERROR', 'Please specify a target video URL or select a local video.');
+      appendLog('ERROR', 'Please choose a video first.');
+      return;
+    }
+
+    if (voiceEngine === 'gemini' && !hasGoogleKey) {
+      appendLog('ERROR', 'The natural voice needs a Google Gemini key. Add the key, or change Voice Type to Standard.');
       return;
     }
 
     const payload = {
       url: url.trim(),
+      voice_engine: voiceEngine,
       voice,
       whisper_model: whisperModel,
       speech_rate: speechRate,
@@ -254,8 +302,11 @@ export default function Home() {
     setProgressPct(0);
     setCurrentStage(1);
     setStageBadge('Starting');
-    setStageHeadline('Initializing dubbing pipeline...');
+    setStageHeadline('Please wait...');
     setCompletedData(null);
+    setSegments([]);
+    setActiveSegmentId(null);
+    setGridView('grid');
     setIngestedSourcePath('');
     setPreviewTab('source');
 
@@ -298,7 +349,7 @@ export default function Home() {
       setStageBadge('Cancelled');
       setProgressPct(0);
       setCurrentStage(0);
-      setStageHeadline('Operation cancelled by user.');
+      setStageHeadline('You stopped the dubbing.');
     } catch (err) {
       appendLog('ERROR', `Cancellation failed: ${err.message || err}`);
     }
@@ -466,7 +517,7 @@ export default function Home() {
       />
 
       {/* 2. Main Dynamic Content Area */}
-      <div className="flex-1 flex flex-col overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]">
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]">
         {/* Top Header Bar */}
         <Header
           systemStatus={systemStatus}
@@ -480,176 +531,93 @@ export default function Home() {
         />
 
         {/* View Switcher (keep Editor & Search mounted so video preview and search results persist across tabs) */}
-        <main className={activeTab === 'editor' ? 'flex-1 flex overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]' : 'hidden'}>
-            {/* Left/Center Canvas: Greeting Stats + Video Preview + Timeline + Output Console */}
-            <section className="flex-1 flex flex-col overflow-y-auto bg-[#f6f5f0] dark:bg-[#0c0d12] p-5 space-y-4">
-              
-              {/* Studio Overview Card (Matching reference top card with stats & wave) */}
-              <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-5 shadow-sm flex items-center justify-between shrink-0 transition-colors">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-dash-orange" />
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-dash-orange font-mono">AI Dubbing Engine</span>
-                  </div>
-                  <h2 className="text-xl font-extrabold text-zinc-900 dark:text-white tracking-tight">Studio Dashboard</h2>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Automated speech extraction, translation, and neural voice remuxing.</p>
-                </div>
+        <main className={activeTab === 'editor' ? 'flex-1 min-h-0 flex gap-2 p-2 overflow-hidden bg-[#f6f5f0] dark:bg-[#0c0d12]' : 'hidden'}>
+          {/* Left: video and dubbing settings */}
+          <aside className="w-[300px] shrink-0 overflow-y-auto space-y-2">
+            <VideoPreview
+              url={url}
+              proxy={proxy}
+              selectedVideoMeta={selectedVideoMeta}
+              ingestedSourcePath={ingestedSourcePath}
+              completedData={completedData}
+              isRunning={isRunning}
+              previewTab={previewTab}
+              setPreviewTab={setPreviewTab}
+              onSelectLocalFile={handleSelectLocalFile}
+              onOpenSearch={() => setIsSearchOpen(true)}
+              onOpenTheater={(media) => setTheaterMedia(media)}
+              onOpenExternal={handleOpenExternalVideo}
+              videoRef={setVideoEl}
+              onClearVideo={() => {
+                setUrl('');
+                setSelectedVideoMeta(null);
+                setCompletedData(null);
+              }}
+            />
+            <VoiceSelection
+              voiceEngine={voiceEngine}
+              setVoiceEngine={handleVoiceEngineChange}
+              hasGoogleKey={hasGoogleKey}
+              vocalEnhancer={vocalEnhancer}
+              setVocalEnhancer={setVocalEnhancer}
+            />
+            <EngineParameters
+              whisperModel={whisperModel}
+              setWhisperModel={setWhisperModel}
+              speechRate={speechRate}
+              setSpeechRate={setSpeechRate}
+              audioDelay={audioDelay}
+              setAudioDelay={setAudioDelay}
+              geminiKey={geminiKey}
+              setGeminiKey={setGeminiKey}
+              remuxMode={remuxMode}
+              setRemuxMode={setRemuxMode}
+              proxy={proxy}
+              setProxy={setProxy}
+            />
+          </aside>
 
-                {/* Right Visual Stats & Wave */}
-                <div className="flex items-center gap-6">
-                  {/* Mini Stats Column */}
-                  <div className="flex items-center gap-4 text-center">
-                    <div className="bg-[#faf9f5] dark:bg-[#1a1c24] border border-[#ebe7df] dark:border-[#2b2d38] px-3.5 py-2 rounded-xl">
-                      <div className="text-sm font-extrabold text-zinc-900 dark:text-white font-mono">
-                        {systemStatus === 'Processing' ? '1' : '0'}
-                      </div>
-                      <div className="text-[10px] text-zinc-400 font-medium">Active</div>
-                    </div>
-                    <div className="bg-[#faf9f5] dark:bg-[#1a1c24] border border-[#ebe7df] dark:border-[#2b2d38] px-3.5 py-2 rounded-xl">
-                      <div className="text-sm font-extrabold text-zinc-900 dark:text-white font-mono">
-                        {whisperModel}
-                      </div>
-                      <div className="text-[10px] text-zinc-400 font-medium">Whisper</div>
-                    </div>
-                  </div>
-
-                  {/* Decorative Orange Waveform Graph (like reference image) */}
-                  <div className="hidden lg:block w-44 h-12 relative">
-                    <svg className="w-full h-full overflow-visible" viewBox="0 0 160 50">
-                      <path
-                        d="M0,35 Q20,15 40,28 T80,10 T120,30 T160,18"
-                        fill="none"
-                        stroke="#ff6b00"
-                        strokeWidth="2.5"
-                        strokeLinecap="round"
-                      />
-                      <circle cx="120" cy="30" r="3.5" fill="#ff6b00" />
-                    </svg>
-                  </div>
-                </div>
-              </div>
-
-              {/* Screen Video Preview Card */}
-              <VideoPreview
-                url={url}
-                proxy={proxy}
-                selectedVideoMeta={selectedVideoMeta}
-                ingestedSourcePath={ingestedSourcePath}
-                completedData={completedData}
-                isRunning={isRunning}
-                previewTab={previewTab}
-                setPreviewTab={setPreviewTab}
-                onSelectLocalFile={handleSelectLocalFile}
-                onOpenSearch={() => setIsSearchOpen(true)}
-                onOpenTheater={(media) => setTheaterMedia(media)}
-                onOpenExternal={handleOpenExternalVideo}
-              />
-
-              {/* Timeline Track Card */}
-              <TimelineTrack
-                currentStage={currentStage}
-                stageBadge={stageBadge}
-                stageHeadline={stageHeadline}
-                progressPct={progressPct}
-              />
-
-              {/* Video Complete Banner */}
-              <SuccessBanner
-                completedData={completedData}
-                onPlayVideo={() => handlePlayVideoPath(completedData?.outputPath, completedData?.downloadUrl)}
-                onRevealFile={() => handleRevealPath(completedData?.outputPath)}
-              />
-
-              {/* Activity Log Monitor Card */}
-              <TerminalMonitor
-                logs={logs}
-                autoScroll={autoScroll}
-                setAutoScroll={setAutoScroll}
-                onCopyLogs={() => {
-                  const text = logs.map((l) => `[${l.time}] [${l.level}] ${l.message}`).join('\n');
-                  navigator.clipboard.writeText(text);
-                  appendLog('INFO', 'Logs copied to clipboard.');
-                }}
-              />
-            </section>
-
-            {/* Right Inspector Panel (400px) */}
-            <aside className="w-[400px] border-l border-[#ebe7df] dark:border-[#242630] bg-[#fbfaf7] dark:bg-[#121319] flex flex-col justify-between shrink-0 overflow-y-auto p-5 space-y-4 transition-colors">
-              <div className="space-y-4">
-                <div className="pb-1 border-b border-[#ebe7df] dark:border-[#242630] flex items-center justify-between">
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-white flex items-center gap-2">
-                    <span className="w-1.5 h-3 bg-dash-orange rounded-sm" />
-                    Dubbing Parameters
-                  </h2>
-                  <span className="text-[10px] text-zinc-400 font-mono">Inspector</span>
-                </div>
-
-                {/* Media Source Input */}
-                <MediaSource
-                  url={url}
-                  setUrl={setUrl}
-                  selectedVideoMeta={selectedVideoMeta}
-                  onOpenSearch={() => setIsSearchOpen(true)}
-                  onSelectLocalFile={handleSelectLocalFile}
+          {/* Right: subtitle grid, progress and timeline */}
+          <section className="flex-1 min-w-0 flex flex-col gap-2">
+            <SubtitleGrid
+              segments={segments}
+              activeId={activeSegmentId}
+              isRunning={isRunning}
+              voice={voice}
+              setVoice={setVoice}
+              view={gridView}
+              setView={setGridView}
+              onSeek={handleSeek}
+              onStart={handleStartPipeline}
+              onCancel={handleCancelPipeline}
+              logPanel={
+                <TerminalMonitor
+                  logs={logs}
+                  autoScroll={autoScroll}
+                  setAutoScroll={setAutoScroll}
+                  onCopyLogs={() => {
+                    const text = logs.map((l) => `[${l.time}] [${l.level}] ${l.message}`).join('\n');
+                    navigator.clipboard.writeText(text);
+                    appendLog('INFO', 'Logs copied to clipboard.');
+                  }}
                 />
-
-                {/* Neural Voice & Vocal Realism */}
-                <VoiceSelection
-                  voice={voice}
-                  setVoice={setVoice}
-                  vocalEnhancer={vocalEnhancer}
-                  setVocalEnhancer={setVocalEnhancer}
-                />
-
-                {/* Engine Settings */}
-                <EngineParameters
-                  whisperModel={whisperModel}
-                  setWhisperModel={setWhisperModel}
-                  speechRate={speechRate}
-                  setSpeechRate={setSpeechRate}
-                  audioDelay={audioDelay}
-                  setAudioDelay={setAudioDelay}
-                  geminiKey={geminiKey}
-                  setGeminiKey={setGeminiKey}
-                  remuxMode={remuxMode}
-                  setRemuxMode={setRemuxMode}
-                  proxy={proxy}
-                  setProxy={setProxy}
-                />
-              </div>
-
-              {/* Action Buttons */}
-              <div className="pt-3 border-t border-[#ebe7df] dark:border-[#242630] space-y-2">
-                <button
-                  onClick={handleStartPipeline}
-                  disabled={isRunning}
-                  className="w-full py-3.5 px-4 rounded-xl font-bold text-xs uppercase tracking-wider text-white bg-dash-orange hover:bg-orange-600 active:scale-[0.99] shadow-md shadow-orange-500/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {isRunning ? (
-                    <>
-                      <span className="inline-block animate-spin mr-1">⟳</span>
-                      <span>Processing Pipeline...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-4 h-4 fill-white text-white" />
-                      <span>Start Dubbing Pipeline</span>
-                    </>
-                  )}
-                </button>
-
-                {isRunning && (
-                  <button
-                    onClick={handleCancelPipeline}
-                    className="w-full py-2 px-3 rounded-xl text-xs font-bold text-dash-orange hover:bg-orange-100/60 dark:hover:bg-orange-500/20 border border-orange-300 dark:border-orange-500/30 transition-all flex items-center justify-center gap-1.5"
-                  >
-                    <XCircle className="w-3.5 h-3.5" />
-                    <span>Cancel Operation</span>
-                  </button>
-                )}
-              </div>
-            </aside>
-          </main>
+              }
+            />
+            <SuccessBanner
+              completedData={completedData}
+              onPlayVideo={() => handlePlayVideoPath(completedData?.outputPath, completedData?.downloadUrl)}
+              onRevealFile={() => handleRevealPath(completedData?.outputPath)}
+            />
+            <PipelineProgress
+              isRunning={isRunning}
+              currentStage={currentStage}
+              stageBadge={stageBadge}
+              stageHeadline={stageHeadline}
+              progressPct={progressPct}
+            />
+            <SubtitleTimeline segments={segments} videoEl={videoEl} onSeek={handleSeek} />
+          </section>
+        </main>
 
         {/* Keep MovieExplorerView mounted so search results & scroll position persist across tab switches */}
         <div className={activeTab === 'search' ? 'flex-1 flex flex-col overflow-hidden' : 'hidden'}>

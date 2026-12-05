@@ -449,6 +449,35 @@ def get_media_duration(file_path: str, ffmpeg_exe: str) -> float:
     return 60.0  # Safe default
 
 
+# Natural AI voice (Google Gemini). Each model has its own daily request limit,
+# so the second one takes over when the first runs out.
+GEMINI_TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
+GEMINI_VOICES = {"km-KH-PisethNeural": "Algieba", "km-KH-SreymomNeural": "Sulafat"}
+GEMINI_REQUEST_GAP_SEC = 6.5  # about 10 requests per minute are allowed
+
+
+class NaturalVoiceUnavailable(Exception):
+    """The natural voice cannot be used for the rest of this job (bad key or daily limit)."""
+
+
+def group_lines_for_speech(segments: list, max_gap: float = 0.6, max_length: float = 14.0) -> list:
+    """Joins Khmer lines spoken back to back, so they are voiced in one request."""
+    groups = []
+    for seg in segments:
+        prev = groups[-1] if groups else None
+        if (
+            prev
+            and contains_khmer(seg.get("km_text", ""))
+            and contains_khmer(prev[-1].get("km_text", ""))
+            and seg["start"] - prev[-1]["end"] <= max_gap
+            and seg["end"] - prev[0]["start"] <= max_length
+        ):
+            prev.append(seg)
+        else:
+            groups.append([seg])
+    return groups
+
+
 class DubbingAPI:
     """
     Exposed pywebview JavaScript API interface and pipeline orchestrator.
@@ -467,13 +496,15 @@ class DubbingAPI:
             "stage": 0,
             "stage_name": "Idle",
             "progress": 0,
-            "message": "Ready to initialize dubbing pipeline",
+            "message": "Ready. Add a video to start.",
             "url": "",
             "source_path": "",
+            "segments": [],
         }
         self._ffmpeg_path = resolve_ffmpeg_path()
         # Optional callback(event_name, data) for non-pywebview hosts (web server mode)
         self._event_sink = None
+        self._voice_note = ""  # shown when part of a job could not use the natural voice
         self._search_session = None
         self._search_cache = {}
         self._search_lock = threading.Lock()
@@ -554,8 +585,13 @@ class DubbingAPI:
             print(f"[Broadcast Error] {e}", file=sys.stderr)
 
     def _emit_progress(self, stage: int, stage_name: str, progress: float, message: str = "",
-                      log_level: str = "INFO", log_text: str = "", khmer_text: str = None):
-        """Helper to send engine update events."""
+                      log_level: str = "INFO", log_text: str = "", khmer_text: str = None,
+                      segment: dict = None, segment_status: str = ""):
+        """
+        Helper to send engine update events. Pass `segment` to also update that
+        line in the UI subtitle grid, with `segment_status` one of:
+        transcribed, translated, untranslated, voiced, voice_failed.
+        """
         thread_seq = getattr(self._tls, "job_seq", 0)
         if thread_seq and thread_seq != self._active_job_id:
             return
@@ -577,6 +613,21 @@ class DubbingAPI:
                 "khmer": khmer_text
             }
         }
+        if segment is not None:
+            row = {
+                "id": segment["id"],
+                "start": float(segment["start"]),
+                "end": float(segment["end"]),
+                "text": segment["text"],
+                "km_text": segment.get("km_text", ""),
+                "status": segment_status,
+            }
+            rows = self._job_state["segments"]
+            if row["id"] < len(rows):
+                rows[row["id"]] = row
+            else:
+                rows.append(row)
+            payload["segment"] = row
         self._broadcast("onEngineUpdate", payload)
 
     def _run_abortable_subprocess(self, cmd: list) -> tuple:
@@ -611,6 +662,7 @@ class DubbingAPI:
         alive = bool(self._pipeline_thread and self._pipeline_thread.is_alive() and not self._is_aborted)
         state = dict(self._job_state)
         state["is_running"] = alive
+        state["segments"] = list(state["segments"])
         return state
 
     def start_pipeline(self, options: dict) -> dict:
@@ -630,9 +682,10 @@ class DubbingAPI:
             "stage": 1,
             "stage_name": "Starting",
             "progress": 0,
-            "message": "Initializing dubbing pipeline...",
+            "message": "Starting...",
             "url": (options.get("url") or "").strip(),
             "source_path": "",
+            "segments": [],
         })
         self._pipeline_thread = threading.Thread(
             target=self._run_pipeline_worker,
@@ -1043,6 +1096,7 @@ class DubbingAPI:
         audio_delay_ms = float(options.get("audio_delay_ms", 250))
         production_mode = options.get("production_mode", "direct")
         vocal_enhancer = options.get("vocal_enhancer", "studio_human")
+        natural_voice = options.get("voice_engine") == "gemini"
         if production_mode == "recap":
             remux_mode = "duck"
 
@@ -1056,7 +1110,7 @@ class DubbingAPI:
                 stage=1,
                 stage_name="Media Ingestion",
                 progress=2.0,
-                message="Initializing ingestion...",
+                message="Starting...",
                 log_level="INFO",
                 log_text=f"Dubbing job {job_id} started. Target: {url}"
             )
@@ -1107,7 +1161,8 @@ class DubbingAPI:
             # STAGE 5: Voiceover Synthesis (edge-tts) & Audio Alignment
             # =========================================================
             aligned_voiceover_wav = self._stage_5_synthesize_voiceover(
-                translated_segments, voice, speech_rate, video_duration, job_stem_dir, proxy, audio_delay_ms, vocal_enhancer
+                translated_segments, voice, speech_rate, video_duration, job_stem_dir, proxy, audio_delay_ms, vocal_enhancer,
+                gemini_api_key if natural_voice else ""
             )
             if self._is_aborted:
                 return
@@ -1128,7 +1183,8 @@ class DubbingAPI:
                 "output_path": os.path.abspath(final_output_path),
                 "filename": os.path.basename(final_output_path),
                 "file_size": f"{final_size_mb:.2f} MB",
-                "duration": duration_str
+                "duration": duration_str,
+                "note": self._voice_note
             })
 
         except InterruptedError:
@@ -1170,7 +1226,7 @@ class DubbingAPI:
             stage=1,
             stage_name="Media Ingestion",
             progress=5.0,
-            message="Analyzing media source...",
+            message="Checking the video...",
             log_level="INFO",
             log_text="Inspecting target video source..."
         )
@@ -1181,7 +1237,7 @@ class DubbingAPI:
                 stage=1,
                 stage_name="Media Ingestion",
                 progress=15.0,
-                message="Loaded local video file.",
+                message="Video file is ready.",
                 log_level="INFO",
                 log_text=f"Using local file directly: {target_url}"
             )
@@ -1228,7 +1284,7 @@ class DubbingAPI:
             stage=1,
             stage_name="Media Ingestion",
             progress=7.0,
-            message="Connecting to stream via yt-dlp...",
+            message="Connecting to the website...",
             log_level="INFO",
             log_text="Querying media manifest and formats..."
         )
@@ -1268,7 +1324,7 @@ class DubbingAPI:
             stage=2,
             stage_name="Audio Extraction",
             progress=18.0,
-            message="Extracting 16kHz mono PCM WAV...",
+            message="Getting the sound from the video...",
             log_level="INFO",
             log_text=f"Running ffmpeg extraction on: {os.path.basename(video_path)}"
         )
@@ -1292,7 +1348,7 @@ class DubbingAPI:
             stage=2,
             stage_name="Audio Extraction",
             progress=22.0,
-            message="Audio extraction complete (16kHz PCM).",
+            message="Sound is ready.",
             log_level="SUCCESS",
             log_text=f"Created speech-ready WAV: {os.path.basename(output_wav)}"
         )
@@ -1304,7 +1360,7 @@ class DubbingAPI:
             stage=3,
             stage_name="Speech-to-Text",
             progress=24.0,
-            message=f"Loading faster-whisper model ({model_size}-int8)...",
+            message="Getting ready to listen...",
             log_level="INFO",
             log_text=f"Initializing faster-whisper (model={model_size}, compute_type=int8)..."
         )
@@ -1317,7 +1373,7 @@ class DubbingAPI:
             stage=3,
             stage_name="Speech-to-Text",
             progress=27.0,
-            message="Transcribing dialogue segments...",
+            message="Listening to the speech...",
             log_level="INFO",
             log_text="Running transcription inference..."
         )
@@ -1336,7 +1392,7 @@ class DubbingAPI:
             stage=3,
             stage_name="Speech-to-Text",
             progress=29.0,
-            message=f"Detected speech language: {info.language} ({info.language_probability*100:.1f}%)",
+            message=f"Language found: {info.language}",
             log_level="WHISPER",
             log_text=f"Detected language '{info.language}' with {info.language_probability*100:.1f}% confidence."
         )
@@ -1365,9 +1421,11 @@ class DubbingAPI:
                 stage=3,
                 stage_name="Speech-to-Text",
                 progress=current_pct,
-                message=f"Transcribed {len(segments)} segments ({format_timestamp(s.end)} / {format_timestamp(total_duration)})...",
+                message=f"Found {len(segments)} lines ({format_timestamp(s.end)} / {format_timestamp(total_duration)})...",
                 log_level="WHISPER",
-                log_text=f"{time_tag} {text}"
+                log_text=f"{time_tag} {text}",
+                segment=item,
+                segment_status="transcribed"
             )
 
         if not segments:
@@ -1382,16 +1440,18 @@ class DubbingAPI:
                 stage=3,
                 stage_name="Speech-to-Text",
                 progress=40.0,
-                message="No spoken dialogue detected; injected placeholder dialogue.",
+                message="No speech found in this video.",
                 log_level="WARN",
-                log_text="Audio stream contained no clear dialogue. Defaulting to intro narration."
+                log_text="Audio stream contained no clear dialogue. Defaulting to intro narration.",
+                segment=segments[0],
+                segment_status="transcribed"
             )
 
         self._emit_progress(
             stage=3,
             stage_name="Speech-to-Text",
             progress=40.0,
-            message=f"Transcription finished ({len(segments)} segments).",
+            message=f"Finished listening. Found {len(segments)} lines.",
             log_level="SUCCESS",
             log_text=f"Successfully extracted {len(segments)} timestamped dialogue segments."
         )
@@ -1588,7 +1648,7 @@ class DubbingAPI:
             stage=4,
             stage_name="Translation",
             progress=42.0,
-            message="Initializing Khmer translator...",
+            message="Starting Khmer translation...",
             log_level="INFO",
             log_text=f"Connecting to translation engine (source={source_language}, target=Khmer/km)..."
         )
@@ -1602,7 +1662,7 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=43.0,
-                message="Using network proxy for translation...",
+                message="Connecting to the translator...",
                 log_level="INFO",
                 log_text=f"Translation routed through proxy: {proxies.get('http') or proxies.get('https')}"
             )
@@ -1617,7 +1677,7 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=60.0,
-                message="Source audio is already Khmer; translation skipped.",
+                message="The video is already in Khmer.",
                 log_level="SUCCESS",
                 log_text="Detected Khmer speech. Reusing original dialogue text."
             )
@@ -1643,7 +1703,7 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=44.0,
-                message=f"Translating with {engine_name} (Movie Dubbing Quality)...",
+                message=f"Translating with {engine_name}...",
                 log_level="INFO",
                 log_text=f"Connecting to {engine_name} with drama translation prompt."
             )
@@ -1941,10 +2001,12 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=pct,
-                message=f"Translated {idx+1}/{total} dialogue lines to Khmer...",
+                message=f"Translated {idx+1} of {total} lines",
                 log_level="TRANSLATE" if provider else "WARN",
                 log_text=f"{time_tag} [{provider or 'UNTRANSLATED'}] Original: {original_text}",
-                khmer_text=khmer_text if provider else None
+                khmer_text=khmer_text if provider else None,
+                segment=seg,
+                segment_status="translated" if provider else "untranslated"
             )
             # Be gentle with public endpoints to avoid rate limiting.
             time.sleep(0.5 if provider == "MyMemory" else 0.7)
@@ -1955,7 +2017,7 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=60.0,
-                message=f"Translation finished with {untranslated}/{total} untranslated segments.",
+                message=f"Translation finished. {untranslated} of {total} lines could not be translated.",
                 log_level="WARN",
                 log_text=(
                     f"Could not translate {untranslated}/{total} segments "
@@ -1967,35 +2029,99 @@ class DubbingAPI:
                 stage=4,
                 stage_name="Translation",
                 progress=60.0,
-                message=f"Khmer translation completed ({total} segments).",
+                message=f"All {total} lines translated to Khmer.",
                 log_level="SUCCESS",
                 log_text=f"All {total} dialogue segments translated to Khmer ({summary})."
             )
         return segments
 
+    def _pause(self, seconds: float):
+        """Sleeps, but stops right away if the user cancels."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._is_aborted:
+                raise InterruptedError("Cancelled by user")
+            time.sleep(0.2)
+
+    def _synthesize_natural_voice(self, text: str, voice: str, api_key: str, models: list,
+                                  proxies: dict, out_path: str):
+        """
+        Saves one spoken passage as WAV using Gemini TTS. Models that reach their
+        daily limit are removed from `models`.
+        """
+        import base64
+        import requests
+
+        body = {
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": text,
+                    "speechMetadata": {"style": "natural, emotional movie dialogue"}
+                }]
+            }],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"voice": GEMINI_VOICES.get(voice, "Algieba")}}
+            }
+        }
+        last_error = "no audio returned"
+        for _ in range(6):
+            if not models:
+                raise NaturalVoiceUnavailable("daily limit reached")
+            try:
+                resp = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{models[0]}:generateContent",
+                    headers={"x-goog-api-key": api_key}, json=body, proxies=proxies or None, timeout=120
+                )
+            except requests.RequestException as e:
+                last_error = type(e).__name__
+                self._pause(3)
+                continue
+
+            if resp.status_code == 200:
+                for candidate in resp.json().get("candidates", []):
+                    for part in candidate.get("content", {}).get("parts", []):
+                        audio = part.get("inlineData", {}).get("data")
+                        if audio:
+                            with open(out_path, "wb") as f:
+                                f.write(base64.b64decode(audio))
+                            return
+                self._pause(GEMINI_REQUEST_GAP_SEC)
+                continue
+
+            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code in (401, 403) or "API_KEY_INVALID" in resp.text:
+                raise NaturalVoiceUnavailable("Google did not accept the API key")
+            if resp.status_code == 404 or (resp.status_code == 429 and "PerDay" in resp.text):
+                models.pop(0)
+            elif resp.status_code == 400:
+                break  # this text was refused; retrying will not help
+            else:
+                self._pause(20 if resp.status_code == 429 else 3)
+        raise RuntimeError(last_error)
+
     def _stage_5_synthesize_voiceover(self, segments: list, voice: str, rate: str,
                                       total_duration: float, stem_dir: str, proxy_url: str = "",
                                       audio_delay_ms: float = 250.0,
-                                      vocal_enhancer: str = "studio_human") -> str:
+                                      vocal_enhancer: str = "studio_human",
+                                      gemini_api_key: str = "") -> str:
         """
-        Synthesizes natural Khmer speech for each segment using edge-tts with
+        Synthesizes Khmer speech with the Gemini natural voice when `gemini_api_key`
+        is given (falling back to edge-tts if it stops working), otherwise edge-tts with
         SSML natural breathing and studio vocal mastering (human chest warmth EQ,
         de-essing, broadcast dynamic compression & acoustic room presence).
         """
-        enhancer_label = {
-            "studio_human": "Studio Human Voice (Chest Warmth + Natural Breathing)",
-            "dramatic_movie": "Dramatic Movie Narrator (Deep Tone + Studio Reverb)",
-            "warm_storyteller": "Warm Storyteller (Intimate Acoustic Presence)",
-            "raw": "Standard Synthetic Voice (Dry)"
-        }.get(vocal_enhancer, "Studio Human Voice")
-
         self._emit_progress(
             stage=5,
             stage_name="Voiceover Synthesis",
             progress=62.0,
-            message=f"Synthesizing voiceover: {voice} [{enhancer_label}]...",
+            message="Making the Khmer voice...",
             log_level="INFO",
-            log_text=f"Connecting to Microsoft Edge TTS ({voice}, rate={rate}, enhancer={vocal_enhancer}, delay=+{audio_delay_ms:.0f}ms)..."
+            log_text=(
+                f"Connecting to {'Gemini natural voice' if gemini_api_key else 'Microsoft Edge TTS'} "
+                f"({voice}, rate={rate}, enhancer={vocal_enhancer}, delay=+{audio_delay_ms:.0f}ms)..."
+            )
         )
 
         import edge_tts
@@ -2016,6 +2142,13 @@ class DubbingAPI:
         master_audio = np.zeros((total_samples, 2), dtype=np.int16)
 
         total_segs = len(segments)
+        self._voice_note = ""
+        natural_models = list(GEMINI_TTS_MODELS) if gemini_api_key else []
+        groups = group_lines_for_speech(segments) if gemini_api_key else [[s] for s in segments]
+        rate_factor = 1.0 + float(rate.strip("%")) / 100.0
+        lines_done = 0
+        standard_voice_lines = 0
+        last_natural_request = 0.0
 
         # Human Vocal Studio Mastering Chain Configuration
         pitch_val = "+0Hz"
@@ -2055,11 +2188,14 @@ class DubbingAPI:
             t = re.sub(r',\s*,+', ', ', t)
             return t.strip()
 
-        for idx, seg in enumerate(segments):
+        for group in groups:
             if self._is_aborted:
                 raise InterruptedError("Cancelled by user")
 
-            km_text = seg.get("km_text", "").strip()
+            seg = group[0]
+            lines_done += len(group)
+            idx = lines_done - 1
+            km_text = " ".join(s.get("km_text", "").strip() for s in group).strip()
             if not km_text:
                 continue
 
@@ -2070,13 +2206,15 @@ class DubbingAPI:
                     stage=5,
                     stage_name="Voiceover Synthesis",
                     progress=62.0 + ((idx + 1) / max(1, total_segs)) * 22.0,
-                    message=f"Skipped segment {idx+1}: translation unavailable.",
+                    message=f"Skipped line {idx+1}: no translation.",
                     log_level="WARN",
-                    log_text=f"Segment {idx+1} has no Khmer text; skipping TTS: '{km_text[:30]}...'"
+                    log_text=f"Segment {idx+1} has no Khmer text; skipping TTS: '{km_text[:30]}...'",
+                    segment=seg,
+                    segment_status="untranslated"
                 )
                 continue
 
-            mp3_path = os.path.join(tts_dir, f"seg_{idx:04d}.mp3")
+            speech_path = os.path.join(tts_dir, f"seg_{idx:04d}.mp3")
             wav_path = os.path.join(tts_dir, f"seg_{idx:04d}.wav")
 
             speech_input = _humanize_khmer_script(km_text) if vocal_enhancer != "raw" else km_text
@@ -2086,14 +2224,42 @@ class DubbingAPI:
                 communicate = edge_tts.Communicate(
                     speech_input, voice=voice, rate=rate, pitch=pitch_val, proxy=edge_proxy
                 )
-                await communicate.save(mp3_path)
+                await communicate.save(speech_path)
 
             success = False
             last_error = None
-            for attempt in range(3):
+            is_natural = False
+            if natural_models:
+                natural_path = os.path.join(tts_dir, f"seg_{idx:04d}_natural.wav")
+                try:
+                    self._pause(last_natural_request + GEMINI_REQUEST_GAP_SEC - time.time())
+                    last_natural_request = time.time()
+                    self._synthesize_natural_voice(
+                        km_text, voice, gemini_api_key, natural_models, proxies, natural_path
+                    )
+                    speech_path = natural_path
+                    success = is_natural = True
+                except InterruptedError:
+                    raise
+                except Exception as e:
+                    if isinstance(e, NaturalVoiceUnavailable):
+                        natural_models = []
+                        self._voice_note = str(e)
+                    self._emit_progress(
+                        stage=5,
+                        stage_name="Voiceover Synthesis",
+                        progress=62.0 + (lines_done / total_segs) * 22.0,
+                        message=f"Using the standard voice for line {idx+1}.",
+                        log_level="WARN",
+                        log_text=f"Natural voice failed ({e}). Using the standard voice instead."
+                    )
+            if gemini_api_key and not is_natural:
+                standard_voice_lines += len(group)
+
+            for attempt in range(0 if success else 3):
                 try:
                     asyncio.run(_synthesize())
-                    if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 0:
+                    if os.path.isfile(speech_path) and os.path.getsize(speech_path) > 0:
                         success = True
                         break
                 except Exception as e:
@@ -2104,21 +2270,28 @@ class DubbingAPI:
 
             if not success:
                 error_detail = f" ({type(last_error).__name__}: {last_error})" if last_error else ""
-                self._emit_progress(
-                    stage=5,
-                    stage_name="Voiceover Synthesis",
-                    progress=pct,
-                    message=f"Warning: TTS skipped segment {idx+1}",
-                    log_level="WARN",
-                    log_text=f"TTS failed for '{km_text[:30]}...'{error_detail}"
-                )
+                for line in group:
+                    self._emit_progress(
+                        stage=5,
+                        stage_name="Voiceover Synthesis",
+                        progress=pct,
+                        message=f"Could not make the voice for line {line['id']+1}.",
+                        log_level="WARN",
+                        log_text=f"TTS failed for '{line['km_text'][:30]}...'{error_detail}",
+                        segment=line,
+                        segment_status="voice_failed"
+                    )
                 continue
 
             # Calculate duration matching: stretch or compress Khmer TTS audio to match the original actor's speech duration
-            target_dur = max(0.5, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
-            tts_dur = get_media_duration(mp3_path, self._ffmpeg_path)
+            target_dur = max(0.5, float(group[-1].get("end", 0.0)) - float(seg.get("start", 0.0)))
+            tts_dur = get_media_duration(speech_path, self._ffmpeg_path)
 
             all_filters = []
+            if is_natural and rate_factor != 1.0:
+                # edge-tts applies the Dub Speed itself; the natural voice needs it here
+                all_filters.append(f"atempo={rate_factor:.3f}")
+                tts_dur /= rate_factor
             if tts_dur > 0:
                 speed_ratio = tts_dur / target_dur
                 # Clamp to natural human speech bounds (0.85x to 1.35x) so audio sounds completely natural
@@ -2129,7 +2302,8 @@ class DubbingAPI:
                     atempo = max(0.88, speed_ratio)
                     all_filters.append(f"atempo={atempo:.3f}")
 
-            if vocal_filters:
+            # "Studio Human" only warms up the robotic standard voice
+            if vocal_filters and not (is_natural and vocal_enhancer == "studio_human"):
                 all_filters.extend(vocal_filters)
 
             filter_args = ["-filter:a", ",".join(all_filters)] if all_filters else []
@@ -2137,7 +2311,7 @@ class DubbingAPI:
             # Convert segment mp3 to 48kHz stereo WAV with dynamic duration matching + vocal mastering
             convert_cmd = [
                 self._ffmpeg_path, "-y",
-                "-i", mp3_path,
+                "-i", speech_path,
                 *filter_args,
                 "-ar", str(sample_rate),
                 "-ac", "2",
@@ -2166,14 +2340,21 @@ class DubbingAPI:
                          seg_samples.astype(np.int32))
                 master_audio[start_sample:end_sample] = np.clip(mixed, -32768, 32767).astype(np.int16)
 
-            self._emit_progress(
-                stage=5,
-                stage_name="Voiceover Synthesis",
-                progress=pct,
-                message=f"Synthesized voiceover {idx+1}/{total_segs}...",
-                log_level="INFO",
-                log_text=f"Rendered voice segment {idx+1}: {km_text[:40]}..."
-            )
+            for line in group:
+                self._emit_progress(
+                    stage=5,
+                    stage_name="Voiceover Synthesis",
+                    progress=pct,
+                    message=f"Made voice for {lines_done} of {total_segs} lines",
+                    log_level="INFO",
+                    log_text=f"Rendered voice segment {line['id']+1}: {line['km_text'][:40]}...",
+                    segment=line,
+                    segment_status="voiced"
+                )
+
+        if standard_voice_lines:
+            reason = f" ({self._voice_note})" if self._voice_note else ""
+            self._voice_note = f"{standard_voice_lines} of {total_segs} lines use the standard voice{reason}."
 
         # Export aligned master WAV
         master_wav_path = os.path.join(stem_dir, "dubbed_voiceover_aligned.wav")
@@ -2187,7 +2368,7 @@ class DubbingAPI:
             stage=5,
             stage_name="Voiceover Synthesis",
             progress=85.0,
-            message="Time-aligned Khmer voiceover track assembled.",
+            message="Khmer voice is ready.",
             log_level="SUCCESS",
             log_text=f"Master voice track created: {os.path.basename(master_wav_path)}"
         )
@@ -2203,7 +2384,7 @@ class DubbingAPI:
             stage=6,
             stage_name="Audio-Video Remux",
             progress=87.0,
-            message="Remuxing audio and video streams...",
+            message="Putting the voice into the video...",
             log_level="INFO",
             log_text="Running ffmpeg remux pipeline..."
         )
@@ -2234,7 +2415,7 @@ class DubbingAPI:
                 stage=6,
                 stage_name="Audio-Video Remux",
                 progress=88.0,
-                message="Transcoding video for playback compatibility...",
+                message="Converting the video. This can take a while...",
                 log_level="INFO",
                 log_text=f"Source video codec '{source_codec or 'unknown'}' is not widely supported on Mac/QuickTime; re-encoding to standard H.264."
             )
@@ -2279,7 +2460,7 @@ class DubbingAPI:
                 stage=6,
                 stage_name="Audio-Video Remux",
                 progress=92.0,
-                message="Ducking filter fell back to pure voiceover replacement...",
+                message="Could not keep the original sound. Using only the Khmer voice...",
                 log_level="WARN",
                 log_text="Background mix not applicable to stream; replacing audio directly."
             )
@@ -2306,7 +2487,7 @@ class DubbingAPI:
             stage=6,
             stage_name="Audio-Video Remux",
             progress=100.0,
-            message="Export complete!",
+            message="Video saved!",
             log_level="SUCCESS",
             log_text=f"Exported finished MP4 ({file_size_mb:.2f} MB): {final_output_path}"
         )

@@ -2,11 +2,11 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  MonitorPlay,
   Play,
   Film,
   Maximize2,
   ExternalLink,
+  X,
   ChevronDown,
   ChevronUp,
   FolderOpen,
@@ -70,6 +70,8 @@ export default function VideoPreview({
   onOpenSearch,
   onOpenTheater,
   onOpenExternal,
+  videoRef,
+  onClearVideo,
 }) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   // 'auto' | 'embed' | 'stream' | 'local'
@@ -165,11 +167,6 @@ export default function VideoPreview({
     return 'No media selected';
   }, [activeMode, completedData, selectedVideoMeta, resolvedStream, hasLocalSource, trimmedUrl]);
 
-  const displayDuration = useMemo(() => {
-    if (activeMode === 'dubbed') return completedData?.duration || '';
-    return selectedVideoMeta?.duration || resolvedStream?.duration || '';
-  }, [activeMode, completedData, selectedVideoMeta, resolvedStream]);
-
   const posterUrl = selectedVideoMeta?.thumbnail || resolvedStream?.thumbnail || (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : '');
 
   // Build theater payload for the active preview
@@ -228,14 +225,8 @@ export default function VideoPreview({
   return (
     <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl shadow-sm overflow-hidden shrink-0 transition-colors duration-200">
       {/* Header Bar */}
-      <div className="px-4 py-2.5 bg-[#faf9f5] dark:bg-[#121319] border-b border-[#ebe7df] dark:border-[#242630] flex items-center justify-between gap-3">
+      <div className="px-2.5 py-2 bg-[#faf9f5] dark:bg-[#121319] border-b border-[#ebe7df] dark:border-[#242630] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-2.5 h-2.5 rounded-full bg-dash-orange shrink-0" />
-          <span className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100 whitespace-nowrap flex items-center gap-1.5">
-            <MonitorPlay className="w-3.5 h-3.5 text-dash-orange" />
-            Video Preview
-          </span>
-
           {/* Source vs Dubbed Tabs */}
           <div className="flex items-center bg-white dark:bg-[#1a1c24] border border-[#e5e1d8] dark:border-[#2a2d39] rounded-xl p-0.5 text-[11px] font-semibold">
             <button
@@ -265,12 +256,6 @@ export default function VideoPreview({
               {hasDubbed && <span className="w-1.5 h-1.5 rounded-full bg-current" />}
             </button>
           </div>
-
-          {displayDuration && (
-            <span className="hidden sm:inline-block px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-orange-50 dark:bg-orange-950/40 text-dash-orange border border-orange-200 dark:border-orange-900/50">
-              {displayDuration}
-            </span>
-          )}
         </div>
 
         {/* Right Header Controls */}
@@ -283,7 +268,6 @@ export default function VideoPreview({
               title="Open Theater Preview"
             >
               <Maximize2 className="w-3 h-3 text-dash-orange" />
-              <span className="hidden sm:inline">Theater</span>
             </button>
           )}
 
@@ -306,6 +290,17 @@ export default function VideoPreview({
             </button>
           )}
 
+          {trimmedUrl && !isRunning && (
+            <button
+              type="button"
+              onClick={onClearVideo}
+              className="p-1.5 rounded-xl text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white bg-white dark:bg-[#1a1c24] border border-[#e5e1d8] dark:border-[#2a2d39] transition-all"
+              title="Remove video and choose another"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setIsCollapsed((v) => !v)}
@@ -319,13 +314,14 @@ export default function VideoPreview({
 
       {/* Body */}
       {!isCollapsed && (
-        <div className="p-4 flex flex-col lg:flex-row gap-4 items-stretch">
-          {/* Left: 16:9 Cinema Screen */}
-          <div className="w-full lg:w-[400px] xl:w-[430px] aspect-video bg-[#0b0c10] rounded-xl overflow-hidden border border-[#242630] relative shrink-0 flex items-center justify-center shadow-inner">
+        <div className="p-2.5 flex flex-col gap-2.5">
+          {/* 16:9 Cinema Screen */}
+          <div className={`w-full ${activeMode === 'empty' ? '' : 'aspect-video'} bg-[#0b0c10] rounded-xl overflow-hidden border border-[#242630] relative shrink-0 flex items-center justify-center shadow-inner`}>
             {activeMode === 'dubbed' && dubbedSrc ? (
               <video
                 key={`dubbed-${dubbedSrc}`}
                 src={dubbedSrc}
+                ref={videoRef}
                 controls
                 playsInline
                 preload="metadata"
@@ -336,6 +332,7 @@ export default function VideoPreview({
               <video
                 key={`local-${localSourceSrc}`}
                 src={localSourceSrc}
+                ref={videoRef}
                 controls
                 playsInline
                 preload="metadata"
@@ -347,6 +344,7 @@ export default function VideoPreview({
               <video
                 key={`stream-${resolvedStream?.streamUrl || trimmedUrl}`}
                 src={resolvedStream?.streamUrl || trimmedUrl}
+                ref={videoRef}
                 controls
                 playsInline
                 preload="metadata"
@@ -406,7 +404,7 @@ export default function VideoPreview({
                 <div>
                   <div className="text-xs font-bold text-zinc-200">No Video Loaded</div>
                   <p className="text-[11px] text-zinc-400 mt-0.5 max-w-[240px]">
-                    Select a local video file, paste a link, or pick a drama to preview here.
+                    Choose a video file or find a drama online.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -439,7 +437,7 @@ export default function VideoPreview({
             )}
           </div>
 
-          {/* Right: Metadata & Preview Source Switcher */}
+          {/* Metadata & Preview Source Switcher */}
           <div className="flex-1 min-w-0 flex flex-col justify-between space-y-3 py-0.5">
             <div className="space-y-2">
               <div className="flex items-center gap-2 flex-wrap">
@@ -498,7 +496,7 @@ export default function VideoPreview({
             </div>
 
             {/* Playback Mode Controls for Source */}
-            {previewTab !== 'dubbed' && trimmedUrl && (
+            {previewTab !== 'dubbed' && hasWebUrl && (
               <div className="pt-2 border-t border-[#f0ece4] dark:border-[#242630] flex flex-wrap items-center gap-2">
                 {ytId && (
                   <button

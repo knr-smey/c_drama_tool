@@ -203,7 +203,8 @@ def events():
         stream(),
         mimetype="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            # no-transform stops the Next.js proxy from gzip-buffering live events
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },

@@ -20,7 +20,7 @@ export default function EngineParameters({
   const [showKey, setShowKey] = useState(false);
 
   return (
-    <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-4 space-y-3.5 shadow-sm transition-colors duration-200">
+    <div className="bg-white dark:bg-[#15161e] border border-[#ebe7df] dark:border-[#242630] rounded-2xl p-3 space-y-3.5 shadow-sm transition-colors duration-200">
       <label className="block text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
         <Sliders className="w-3.5 h-3.5 text-dash-orange" />
         Engine & Mixing
